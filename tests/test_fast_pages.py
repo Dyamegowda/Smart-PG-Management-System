@@ -92,3 +92,65 @@ class ReadBatchTests(TestCase):
         for statement in ['UPDATE rooms SET rent=10', 'SELECT 1; SELECT 2']:
             with self.assertRaises(ValueError):
                 db.query(statement)
+
+class SnapshotTests(TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for target, value in [('_marker', Path(directory.name) / 'marker'),
+                              ('_snapshots', {}), ('manager_hash', lambda: 'synthetic')]:
+            replacement = patch.object(web, target, value)
+            replacement.start()
+            self.addCleanup(replacement.stop)
+        self.client = web.app.test_client()
+        with self.client.session_transaction() as session:
+            session['_user_id'] = 'manager'
+            session['auth_version'] = web.auth_version('manager', 'synthetic')
+
+    @patch.object(web, 'read_batch', return_value=[[], []])
+    def test_manager_hit_bypass_and_cross_worker_change(self, batch):
+        first = self.client.get('/leave')
+        self.assertEqual(first.status_code, 200)
+        cached = self.client.get('/leave')
+        self.assertIn('snapshot;desc="hit"', cached.headers['Server-Timing'])
+        self.assertEqual(cached.headers['Cache-Control'], 'no-store')
+        batch.assert_called_once()
+        self.client.get('/leave', headers={'Cache-Control':'no-cache'})
+        self.client.get('/leave', headers={'X-SmartPG-Refresh':'1'})
+        web._marker.write_bytes(b'another worker')
+        self.client.get('/leave')
+        self.assertEqual(batch.call_count, 4)
+        web.invalidate_views()
+        self.client.get('/leave')
+        self.assertEqual(batch.call_count, 5)
+        self.assertEqual(web.app.test_client().get('/leave').status_code, 302)
+        with patch.object(web, 'manager_hash', return_value='replaced'):
+            self.assertEqual(self.client.get('/leave').status_code, 302)
+
+    @patch.object(web, 'read_batch', return_value=[[], []])
+    def test_expired_and_filtered_pages_are_fresh(self, batch):
+        self.client.get('/visitors')
+        with patch.object(web, 'CACHE_SECONDS', 0):
+            self.client.get('/visitors', headers={'Cache-Control':'no-cache'})
+        self.client.get('/visitors')
+        self.client.get('/visitors?page=2')
+        self.client.get('/visitors?page=2')
+        self.assertEqual(batch.call_count, 5)
+
+    @patch.object(web, 'GridOut')
+    @patch.object(web, 'mongo')
+    def test_thumbnail_preserves_download(self, mongo, grid):
+        import io
+        from PIL import Image
+        original = io.BytesIO()
+        Image.new('RGB', (640,480)).save(original, 'JPEG')
+        grid.return_value.read.return_value = original.getvalue()
+        mongo.__getitem__.return_value.find_one.return_value = {
+            'metadata': {'kind':'photo', 'mime':'image/jpeg'}, 'filename':'avatar.jpg'}
+        path = '/file/' + '1'*24 + '?size=avatar'
+        thumb = self.client.get(path)
+        self.assertEqual(thumb.status_code, 200)
+        self.assertEqual(Image.open(io.BytesIO(thumb.data)).size, (96,72))
+        self.assertEqual(self.client.get(path+'&download=1').data, original.getvalue())

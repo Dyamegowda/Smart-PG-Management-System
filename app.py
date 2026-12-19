@@ -11,6 +11,8 @@ from flask_login import LoginManager, UserMixin, login_user, logout_user, curren
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 from bson import ObjectId
+from gridfs import GridOut
+from threading import Lock
 from PIL import Image, ImageOps
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
@@ -95,6 +97,10 @@ def security_headers(r):
         r.headers['Cache-Control'] = 'public, max-age=86400'
     if hasattr(g, 'request_started'):
         r.headers['Server-Timing'] = f'app;dur={(perf_counter()-g.request_started)*1000:.1f}'
+    if request.endpoint == 'mutate' and r.status_code in (302, 303):
+        invalidate_views()
+    if hasattr(g, 'snapshot_hit'):
+        r.headers['Server-Timing'] += ', snapshot;desc="' + ('hit' if g.snapshot_hit else 'fresh') + '"'
     if hasattr(g, 'sql_ms'):
         r.headers['Server-Timing'] += f', mysql;dur={g.sql_ms:.1f}'
     return r
@@ -277,10 +283,70 @@ def recent_activity():
     return list(mongo.activity.find().sort('created_at', -1).limit(8))
 
 
+# Cache only manager view data. Always render the current session's own HTML.
+# The marker invalidates both Gunicorn workers on the same instance.
+CACHE_SECONDS = 8
+_snapshots = {}
+_snapshot_lock = Lock()
+_marker = Path(app.instance_path) / 'view-generation'
+
+
+def generation():
+    try:
+        return _marker.read_bytes()
+    except FileNotFoundError:
+        return b'initial'
+    except OSError:
+        return None
+
+
+def invalidate_views():
+    with _snapshot_lock:
+        _snapshots.clear()
+        try:
+            _marker.parent.mkdir(exist_ok=True)
+            _marker.write_bytes(secrets.token_bytes(16))
+        except OSError:
+            app.logger.warning('Cannot invalidate other workers. Snapshots expire in eight seconds.')
+
+
+def manager_view(template):
+    """Use a bounded snapshot only for the unfiltered first page."""
+    def decorate(load):
+        @wraps(load)
+        def show():
+            partial = request.headers.get('X-SmartPG-Refresh') == '1'
+            force = (partial or request.cache_control.no_cache or
+                     request.cache_control.max_age == 0 or '_flashes' in session)
+            now = perf_counter()
+            token = generation() if not request.args else None
+            data = None
+            if token is not None and not force:
+                with _snapshot_lock:
+                    entry = _snapshots.get(template)
+                    if entry and entry[0] == token and now < entry[1]:
+                        data = entry[2]
+            g.snapshot_hit = data is not None
+            if data is None:
+                data = load()
+                if token is not None:
+                    with _snapshot_lock:
+                        if generation() == token:
+                            _snapshots[template] = (token, now + CACHE_SECONDS, data)
+            return render_template(template, partial=partial, **data)
+        return show
+    return decorate
+
+
 @app.get('/')
 @login_required
 def dashboard():
     if not current_user.manager: return redirect(url_for('portal'))
+    return dashboard_view()
+
+
+@manager_view('dashboard.html')
+def dashboard_view():
     today = date.today()
     tasks = [_dashboard_io.submit(fn) for fn in
              (complaint_counts, rating_summary, verified_categories, recent_activity)]
@@ -310,18 +376,20 @@ def dashboard():
     monthly = next((p['total'] for p in payments if p['m']==today.strftime('%Y-%m')), 0)
     stats=[('Rooms',occupancy['room_count']),('Total beds',beds),('Current residents',len(active)),('Vacant beds',vacant),('Monthly collection',f"₹{monthly:,.2f}"),('Pending rent',f"₹{due:,.2f}"),('Pending complaints',sum(n for status,n in complaints.items() if status!='Resolved')),('Residents with pending documents',pending_docs),('Residents on leave',onleave),('Food headcount',len(active)-onleave),('Average feedback',f"{feedback['Overall']:.1f}/5" if feedback else '-')]
     charts=[dict(title='Monthly revenue',labels=[p['m'] for p in payments],values=[float(p['total']) for p in payments]),dict(title='Occupancy',labels=['Occupied','Available','Unavailable'],values=[occupied,vacant,beds-occupied-vacant]),dict(title='Complaints',labels=['Pending','In progress','Resolved'],values=[complaints.get(s,0) for s in ['Pending','In progress','Resolved']]),dict(title='Feedback / 5',labels=RATINGS,values=[round(feedback[s],2) if feedback else 0 for s in RATINGS])]
-    return render_template('dashboard.html',partial=request.headers.get('X-SmartPG-Refresh') == '1',stats=stats,charts=charts,logs=logs)
+    return dict(stats=stats, charts=charts, logs=logs)
 
 @app.get('/rooms')
 @manager_only
+@manager_view('rooms.html')
 def rooms_page():
     pictures = _dashboard_io.submit(photos)
     rooms, beds, history = read_batch(['SELECT * FROM rooms ORDER BY number',
         BED_SQL+' ORDER BY rm.number,b.label', HISTORY_SQL+' ORDER BY a.id DESC'])
-    return render_template('rooms.html', rooms=rooms, beds=beds, photos=pictures.result(), history=history, rates=RATES)
+    return dict(rooms=rooms, beds=beds, photos=pictures.result(), history=history, rates=RATES)
 
 @app.get('/residents')
 @manager_only
+@manager_view('residents.html')
 def residents_page():
     pictures = _dashboard_io.submit(photos)
     categories = _dashboard_io.submit(verified_categories)
@@ -331,7 +399,7 @@ def residents_page():
     verified = categories.result()
     required = set(DOC_TYPES[:3])
     pending = {r['id'] for r in rows if not required.issubset(verified.get(r['id'], set()))}
-    return render_template('residents.html',rows=rows,beds=beds,photos=pictures.result(),q=q,pending=pending)
+    return dict(rows=rows,beds=beds,photos=pictures.result(),q=q,pending=pending)
 
 @app.get('/residents/<int:rid>')
 @manager_only
@@ -365,6 +433,7 @@ def page_links(rows, offset, **filters):
 
 @app.get('/rent')
 @manager_only
+@manager_view('rent.html')
 def rent():
     offset = page_offset()
     payments, deposits, residents, bills = read_batch([
@@ -376,7 +445,7 @@ def rent():
     for d in deposits:
         rid = d['resident_id']
         balances[rid] = balances.get(rid, 0) + (d['amount'] if d['kind']=='Received' else -d['amount'])
-    return render_template('rent.html', residents=residents, bills=bills,
+    return dict(residents=residents, bills=bills,
                            payments=payments[:PAGE_SIZE], deposits=deposits, balances=balances,
                            **page_links(payments, offset))
 
@@ -388,6 +457,7 @@ def history_page(collection, filters, offset):
 
 @app.get('/complaints')
 @manager_only
+@manager_view('complaints.html')
 def complaints_page():
     filters={}; status=request.args.get('status',''); category=request.args.get('category',''); room=request.args.get('room','')
     if status: filters['status']=status
@@ -398,37 +468,41 @@ def complaints_page():
     rooms = query('SELECT id,number FROM rooms ORDER BY number')
     rows = history.result()
     choices = dict(status=status, category=category, room=room)
-    return render_template('complaints.html', items=rows[:PAGE_SIZE],
+    return dict(items=rows[:PAGE_SIZE],
                            rooms=rooms,
                            **choices, **page_links(rows, offset, **choices))
 
 @app.get('/feedback')
 @manager_only
+@manager_view('feedback.html')
 def feedback_page():
     items = list(mongo.feedback.find().sort('created_at', -1))
     averages = {name: round(sum(item['scores'][name] for item in items) / len(items), 1)
                 for name in RATINGS} if items else {}
-    return render_template('feedback.html', items=items, averages=averages)
+    return dict(items=items, averages=averages)
 
 
 @app.get('/activity')
 @manager_only
+@manager_view('activity.html')
 def activity():
     offset = page_offset()
     rows = history_page(mongo.activity, {}, offset)
-    return render_template('activity.html', logs=rows[:PAGE_SIZE], **page_links(rows, offset))
+    return dict(logs=rows[:PAGE_SIZE], **page_links(rows, offset))
 
 @app.get('/visitors')
 @manager_only
+@manager_view('visitors.html')
 def visitors():
     residents, items = read_batch([RESIDENT_LIST, 'SELECT v.*,r.name resident FROM visitors v JOIN residents r ON r.id=v.resident_id ORDER BY v.id DESC'])
-    return render_template('visitors.html', residents=residents, items=items)
+    return dict(residents=residents, items=items)
 
 @app.get('/leave')
 @manager_only
+@manager_view('leave.html')
 def leave():
     residents, items = read_batch([RESIDENT_LIST, 'SELECT l.*,r.name resident FROM leaves l JOIN residents r ON r.id=l.resident_id ORDER BY l.id DESC'])
-    return render_template('leave.html', residents=residents, items=items)
+    return dict(residents=residents, items=items)
 
 @app.get('/portal/feedback')
 @login_required
@@ -623,7 +697,17 @@ def media(fid):
     if not f: abort(404)
     m=f['metadata']
     if not current_user.manager and (m['resident_id']!=int(current_user.id) or m['kind']!='complaint'): abort(403)
-    return send_file(io.BytesIO(files.get(id).read()),mimetype=m['mime'],download_name=f['filename'],as_attachment=request.args.get('download')=='1')
+    # Reuse the authorized file metadata instead of querying GridFS twice.
+    stream = io.BytesIO(GridOut(mongo['fs'], file_document=f).read())
+    download = request.args.get('download') == '1'
+    if m['kind'] == 'photo' and not download and request.args.get('size') == 'avatar':
+        with Image.open(stream) as image:
+            image.thumbnail((96, 96))
+            stream = io.BytesIO()
+            image.convert('RGB').save(stream, 'JPEG', quality=80)
+            stream.seek(0)
+        return send_file(stream, mimetype='image/jpeg')
+    return send_file(stream,mimetype=m['mime'],download_name=f['filename'],as_attachment=download)
 
 def pdf_response(buf,c,filename):
     c.showPage(); c.save(); buf.seek(0); return send_file(buf,mimetype='application/pdf',download_name=filename,as_attachment=True)

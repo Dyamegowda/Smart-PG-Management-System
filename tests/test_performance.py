@@ -34,6 +34,10 @@ class PoolTests(unittest.TestCase):
 
 
 class DashboardTests(unittest.TestCase):
+    def setUp(self):
+        web._snapshots.clear()
+        self.addCleanup(web._snapshots.clear)
+
     def test_dashboard_uses_one_sql_checkout_and_live_mongo(self):
         cursor = MagicMock()
         cursor.fetchone.side_effect = [
