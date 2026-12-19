@@ -1,0 +1,529 @@
+import os, io, secrets, re, hmac
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from functools import wraps
+from flask import Flask, render_template, request, redirect, url_for, flash, abort, send_file, session
+from flask_login import LoginManager, UserMixin, login_user, logout_user, current_user, login_required
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+from bson import ObjectId
+from PIL import Image, ImageOps
+from reportlab.pdfgen import canvas
+from reportlab.lib.utils import ImageReader
+import qrcode
+from db import sql, query, one, mongo, files, stamp, init
+from manager_auth import MANAGER_USERNAME, manager_hash, require_manager_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+app=Flask(__name__)
+app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), MAX_CONTENT_LENGTH=12*1024*1024,
+                  SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
+if os.getenv('PG_PRODUCTION') == '1':
+    if len(os.getenv('SECRET_KEY', '')) < 32 or not os.getenv('PG_MANAGER_HASH'):
+        raise RuntimeError('Production requires SECRET_KEY and PG_MANAGER_HASH.')
+    require_manager_hash()
+    app.config['SESSION_COOKIE_SECURE'] = True
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_for=1)
+login=LoginManager(app); login.login_view='signin'
+RATES={2:5500,3:4750,4:4500}
+CATEGORIES=['Water','Food','Electricity','Wi-Fi','Cleanliness','Maintenance','Other']
+RATINGS=['Food','Cleanliness','Water','Wi-Fi','Maintenance','Overall']
+DOC_TYPES=['Masked Aadhaar','College / Employee ID','Rental agreement','Other']
+METHODS=['Cash','UPI','Bank']
+PROFILE_FIELDS=['address','guardian','guardian_phone','emergency','organization']
+
+class User(UserMixin):
+    def __init__(self, id, name, manager=False): self.id=str(id); self.name=name; self.manager=manager
+
+def auth_version(uid, password_hash):
+    # Signed session marker changes whenever the account password changes.
+    return hmac.new(app.secret_key.encode(), f'{uid}:{password_hash}'.encode(), 'sha256').hexdigest()
+
+def session_matches(uid, password_hash):
+    return bool(password_hash) and hmac.compare_digest(
+        session.get('auth_version', ''), auth_version(uid, password_hash))
+
+@login.user_loader
+def load_user(uid):
+    if uid=='manager':
+        if session_matches(uid, manager_hash()): return User(uid,MANAGER_USERNAME,True)
+    if uid.isdigit():
+        r=one('SELECT id,name,password_hash FROM residents WHERE id=%s AND active=1',(int(uid),))
+        if r and session_matches(uid,r['password_hash']): return User(r['id'],r['name'])
+    session.pop('auth_version', None)
+    return None
+
+def manager_only(fn):
+    @wraps(fn)
+    @login_required
+    def wrapped(*a,**kw):
+        if not current_user.manager: abort(403)
+        return fn(*a,**kw)
+    return wrapped
+
+@app.context_processor
+def globals_():
+    if 'csrf' not in session: session['csrf']=secrets.token_hex(24)
+    return dict(csrf=session['csrf'],today=date.today().isoformat(),month=date.today().strftime('%Y-%m'),categories=CATEGORIES,ratings=RATINGS,doc_types=DOC_TYPES,methods=METHODS)
+
+@app.before_request
+def csrf_check():
+    if request.method=='POST' and not hmac.compare_digest(session.get('csrf','!').encode(),request.form.get('csrf','?').encode()): abort(400,'Invalid form token; reload the page.')
+
+@app.after_request
+def security_headers(r):
+    r.headers['X-Content-Type-Options']='nosniff'; r.headers['X-Frame-Options']='DENY'
+    if request.endpoint!='static': r.headers['Cache-Control']='no-store'
+    return r
+
+def text(k, limit=250, required=True):
+    v=request.form.get(k,'').strip()
+    if (required and not v) or len(v)>limit: raise ValueError(f'Invalid {k.replace("_"," ")}.')
+    return v
+
+def integer(k, low=1, high=2147483647):
+    try: v=int(request.form.get(k,''))
+    except ValueError: raise ValueError(f'Invalid {k}.')
+    if not low<=v<=high: raise ValueError(f'Invalid {k}.')
+    return v
+
+def choice(k, options):
+    v=text(k)
+    if v not in options: raise ValueError(f'Invalid {k}.')
+    return v
+
+def money(k, allow_zero=False):
+    try: v=Decimal(request.form.get(k,''))
+    except InvalidOperation: raise ValueError('Invalid amount.')
+    if not v.is_finite() or v<0 or (not allow_zero and v==0) or v>99999999 or v.as_tuple().exponent < -2: raise ValueError('Invalid amount.')
+    return v
+
+def day(k):
+    try: return date.fromisoformat(text(k,10))
+    except ValueError: raise ValueError(f'Invalid {k}.')
+
+def phone(k,required=True):
+    v=text(k,25,required)
+    if v and not re.fullmatch(r'[+0-9 ()-]{7,25}',v): raise ValueError('Invalid phone number.')
+    return v
+
+def oid(s):
+    if not ObjectId.is_valid(s): raise ValueError('Invalid record ID.')
+    return ObjectId(s)
+
+def fetch(c, statement, args=()):
+    c.execute(statement,args); return c.fetchone()
+
+def require(c,statement,args=(),message='Record not found.'):
+    r=fetch(c,statement,args)
+    if not r: raise ValueError(message)
+    return r
+
+def log(action, detail, rid=None):
+    mongo.activity.insert_one(dict(actor=current_user.name, action=action, detail=detail, resident_id=rid, created_at=stamp()))
+
+def res(rid):
+    r=one('SELECT id,name,active FROM residents WHERE id=%s',(rid,))
+    if not r: raise ValueError('Resident not found.')
+    return r
+
+ACTIVE_SQL='''SELECT r.id,r.name,r.email,r.phone,r.age,r.gender,r.joining,r.active,a.id assignment_id,b.id bed_id,b.label bed,rm.id room_id,rm.number room,rm.rent FROM residents r LEFT JOIN assignments a ON a.resident_id=r.id AND a.end_date IS NULL LEFT JOIN beds b ON b.id=a.bed_id LEFT JOIN rooms rm ON rm.id=b.room_id'''
+BED_SQL='''SELECT b.id,b.label,rm.id room_id,rm.number room,rm.status,a.resident_id,r.name FROM beds b JOIN rooms rm ON rm.id=b.room_id LEFT JOIN assignments a ON a.bed_id=b.id AND a.end_date IS NULL LEFT JOIN residents r ON r.id=a.resident_id'''
+BILL_SQL='''SELECT b.id,b.resident_id,r.name,b.month,b.amount,COALESCE(p.paid,0) paid,b.amount-COALESCE(p.paid,0) due FROM bills b JOIN residents r ON r.id=b.resident_id LEFT JOIN (SELECT bill_id,SUM(amount) paid FROM payments GROUP BY bill_id) p ON p.bill_id=b.id'''
+HISTORY_SQL='''SELECT a.resident_id,r.name,rm.number room,b.label bed,a.start_date,a.end_date FROM assignments a JOIN residents r ON r.id=a.resident_id JOIN beds b ON b.id=a.bed_id JOIN rooms rm ON rm.id=b.room_id'''
+
+def resident_rows(): return query(ACTIVE_SQL+' ORDER BY r.active DESC,r.name')
+def bed_rows(): return query(BED_SQL+' ORDER BY rm.number,b.label')
+def available(): return query(BED_SQL+" WHERE rm.status='Active' AND a.id IS NULL ORDER BY rm.number,b.label")
+def photos():
+    d={}
+    for f in mongo['fs.files'].find({'metadata.kind':'photo'}).sort('uploadDate',1): d[f['metadata']['resident_id']]=str(f['_id'])
+    return d
+
+def upload(field, rid, kind, category='', complaint_id=None):
+    f=request.files.get(field)
+    if not f or not f.filename: return None
+    data=f.stream.read(8*1024*1024+1)
+    if len(data)>8*1024*1024: raise ValueError('File exceeds 8 MB.')
+    name=secure_filename(f.filename) or 'upload'; mime='application/pdf'
+    if data.startswith(b'%PDF-') and kind=='document':
+        if not name.lower().endswith('.pdf'): name+='.pdf'
+    else:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                if im.format not in ('JPEG','PNG') or im.width*im.height>16000000: raise ValueError('Use a JPG or PNG image up to 16 megapixels.')
+                im=ImageOps.exif_transpose(im).convert('RGB'); im.thumbnail((1800,1800)); out=io.BytesIO(); im.save(out,'JPEG',quality=88); data=out.getvalue()
+            mime='image/jpeg'; name=name.rsplit('.',1)[0]+'.jpg'
+        except (OSError, Image.DecompressionBombError): raise ValueError('Only valid JPG, PNG, or (documents only) PDF files are accepted.')
+    return files.put(data,filename=name,metadata={'resident_id':rid,'kind':kind,'category':category,'verified':False,'mime':mime,'complaint_id':complaint_id})
+
+def profile_fields():
+    return {k:(phone(k,False) if k in ('guardian_phone','emergency') else text(k,500,False)) for k in PROFILE_FIELDS}
+
+def allocate(c,rid,bed,start):
+    require(c,"SELECT b.id FROM beds b JOIN rooms rm ON rm.id=b.room_id WHERE b.id=%s AND rm.status='Active'",(bed,), 'Bed unavailable.')
+    if fetch(c,'SELECT id FROM assignments WHERE bed_id=%s AND end_date IS NULL',(bed,)): raise ValueError('Bed already occupied.')
+    c.execute('INSERT INTO assignments(resident_id,bed_id,start_date) VALUES (%s,%s,%s)',(rid,bed,start))
+
+def form_resident():
+    name=text('name',100); age=integer('age',16,120); gender=choice('gender',['Male','Female','Other','Prefer not to say']); p=phone('phone'); email=text('email',150).lower()
+    if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email): raise ValueError('Invalid email.')
+    return name,age,gender,p,email
+
+def check_password():
+    p = request.form.get('password', '')
+    if not 8 <= len(p) <= 128 or not p.strip():
+        raise ValueError('Use a password of 8 to 128 characters.')
+    if p != request.form.get('confirm_password', ''):
+        raise ValueError('Passwords do not match.')
+    return generate_password_hash(p)
+
+@app.route('/login', methods=['GET', 'POST'])
+def signin():
+    if current_user.is_authenticated:
+        return redirect(url_for('dashboard' if current_user.manager else 'portal'))
+    role = request.form.get('role') if request.method == 'POST' else request.args.get('role', 'resident')
+    if role not in ('resident', 'manager'):
+        abort(400)
+    if request.method == 'POST':
+        identity = request.form.get('email', '').strip()
+        password = request.form.get('password', '')
+        user = None
+        if role == 'manager':
+            password_hash = manager_hash()
+            if identity == MANAGER_USERNAME and password_hash and check_password_hash(password_hash, password):
+                user = User('manager', MANAGER_USERNAME, True)
+        else:
+            resident = one('SELECT id, name, password_hash FROM residents WHERE email=%s AND active=1',
+                           (identity.lower(),))
+            if resident and check_password_hash(resident['password_hash'], password):
+                user = User(resident['id'], resident['name'])
+                password_hash = resident['password_hash']
+        if user:
+            session.clear()
+            login_user(user)
+            session['auth_version'] = auth_version(user.id, password_hash)
+            return redirect(url_for('dashboard' if user.manager else 'portal'))
+        flash('Check your account type and sign-in details.', 'error')
+    return render_template('login.html', role=role)
+
+
+@app.post('/logout')
+@login_required
+def signout():
+    role = 'manager' if current_user.manager else 'resident'
+    logout_user()
+    session.clear()
+    return redirect(url_for('signin', role=role))
+
+
+@app.get('/')
+@login_required
+def dashboard():
+    if not current_user.manager: return redirect(url_for('portal'))
+    rooms=query("SELECT * FROM rooms WHERE status<>'Archived'"); beds=bed_rows(); rr=resident_rows(); bills=query(BILL_SQL)
+    payments=query('SELECT DATE_FORMAT(paid_at,\'%Y-%m\') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12')[::-1]
+    current=date.today().strftime('%Y-%m'); active=[r for r in rr if r['active']]; active_ids={r['id'] for r in active}; complaints=list(mongo.complaints.find()); feedback=list(mongo.feedback.find()); docs=list(mongo['fs.files'].find({'metadata.kind':'document'})); leaves=query('SELECT DISTINCT resident_id FROM leaves WHERE start_date<=CURDATE() AND (actual IS NULL OR actual>CURDATE())')
+    onleave=len(active_ids & {r['resident_id'] for r in leaves}); pending_docs=sum(1 for r in active if not set(DOC_TYPES[:3]).issubset({d['metadata']['category'] for d in docs if d['metadata']['resident_id']==r['id'] and d['metadata']['verified']}))
+    active_beds=[b for b in beds if b['status']!='Archived']; occupied=sum(b['resident_id'] is not None for b in active_beds); vacant=sum(b['resident_id'] is None and b['status']=='Active' for b in active_beds)
+    stats=[('Rooms',len(rooms)),('Total beds',len(active_beds)),('Current residents',len(active)),('Vacant beds',vacant),('Monthly collection','₹'+f"{next((float(p['total']) for p in payments if p['m']==current),0):,.2f}"),('Pending rent','₹'+f"{sum(float(b['due']) for b in bills if b['month']<=date.today()):,.2f}"),('Pending complaints',sum(c['status']!='Resolved' for c in complaints)),('Residents with pending documents',pending_docs),('Residents on leave',onleave),('Food headcount',len(active)-onleave),('Average feedback',f"{sum(f['scores']['Overall'] for f in feedback)/len(feedback):.1f}/5" if feedback else '—')]
+    charts=[dict(title='Monthly revenue',labels=[p['m'] for p in payments],values=[float(p['total']) for p in payments]),dict(title='Occupancy',labels=['Occupied','Available','Unavailable'],values=[occupied,vacant,len(active_beds)-occupied-vacant]),dict(title='Complaints',labels=['Pending','In progress','Resolved'],values=[sum(c['status']==s for c in complaints) for s in ['Pending','In progress','Resolved']]),dict(title='Feedback / 5',labels=RATINGS,values=[round(sum(f['scores'][s] for f in feedback)/len(feedback),2) if feedback else 0 for s in RATINGS])]
+    return render_template('dashboard.html',stats=stats,charts=charts,logs=list(mongo.activity.find().sort('created_at',-1).limit(8)))
+
+@app.get('/rooms')
+@manager_only
+def rooms_page(): return render_template('rooms.html',rooms=query('SELECT * FROM rooms ORDER BY number'),beds=bed_rows(),photos=photos(),history=query(HISTORY_SQL+' ORDER BY a.id DESC'),rates=RATES)
+
+@app.get('/residents')
+@manager_only
+def residents_page():
+    rows=resident_rows(); q=request.args.get('q','').lower().strip()
+    if q: rows=[r for r in rows if any(q in str(r.get(k) or '').lower() for k in ('name','phone','email','room','id'))]
+    verified=list(mongo['fs.files'].find({'metadata.kind':'document','metadata.verified':True})); pending={r['id'] for r in rows if not set(DOC_TYPES[:3]).issubset({d['metadata']['category'] for d in verified if d['metadata']['resident_id']==r['id']})}
+    return render_template('residents.html',rows=rows,beds=available(),photos=photos(),q=q,pending=pending)
+
+@app.get('/residents/<int:rid>')
+@manager_only
+def profile(rid):
+    r=one(ACTIVE_SQL+' WHERE r.id=%s',(rid,))
+    if not r: abort(404)
+    p=mongo.profiles.find_one({'resident_id':rid}) or {}; docs=list(mongo['fs.files'].find({'metadata.resident_id':rid,'metadata.kind':'document'}).sort('uploadDate',-1));
+    return render_template('profile.html',r=r,p=p,docs=docs,photo=photos().get(rid),beds=available(),history=query(HISTORY_SQL+' WHERE a.resident_id=%s ORDER BY a.id DESC',(rid,)),missing=[d for d in DOC_TYPES[:3] if not any(f['metadata']['category']==d and f['metadata']['verified'] for f in docs)])
+
+@app.get('/rent')
+@manager_only
+def rent(): return render_template('rent.html',residents=resident_rows(),bills=query(BILL_SQL+' ORDER BY b.month DESC,r.name'),payments=query('SELECT p.*,b.month,r.name FROM payments p JOIN bills b ON p.bill_id=b.id JOIN residents r ON r.id=b.resident_id ORDER BY p.id DESC'),deposits=query('SELECT d.*,r.name FROM deposits d JOIN residents r ON r.id=d.resident_id ORDER BY d.id DESC'))
+
+@app.get('/complaints')
+@manager_only
+def complaints_page():
+    filters={}; status=request.args.get('status',''); category=request.args.get('category',''); room=request.args.get('room','')
+    if status: filters['status']=status
+    if category: filters['category']=category
+    if room.isdigit(): filters['room_id']=int(room)
+    return render_template('complaints.html',items=list(mongo.complaints.find(filters).sort('created_at',-1)),rooms=query('SELECT * FROM rooms ORDER BY number'),status=status,category=category,room=room)
+
+@app.get('/feedback')
+@manager_only
+def feedback_page():
+    items = list(mongo.feedback.find().sort('created_at', -1))
+    averages = {name: round(sum(item['scores'][name] for item in items) / len(items), 1)
+                for name in RATINGS} if items else {}
+    return render_template('feedback.html', items=items, averages=averages)
+
+
+@app.get('/activity')
+@manager_only
+def activity(): return render_template('activity.html',logs=list(mongo.activity.find().sort('created_at',-1).limit(500)))
+
+@app.get('/visitors')
+@manager_only
+def visitors(): return render_template('visitors.html',residents=resident_rows(),items=query('SELECT v.*,r.name resident FROM visitors v JOIN residents r ON r.id=v.resident_id ORDER BY v.id DESC'))
+
+@app.get('/leave')
+@manager_only
+def leave(): return render_template('leave.html',residents=resident_rows(),items=query('SELECT l.*,r.name resident FROM leaves l JOIN residents r ON r.id=l.resident_id ORDER BY l.id DESC'))
+
+@app.get('/portal/feedback')
+@login_required
+def portal_feedback():
+    return resident_service(True)
+
+
+@app.get('/portal')
+@login_required
+def portal():
+    return resident_service(False)
+
+
+def resident_service(feedback_view):
+    if current_user.manager:
+        return redirect(url_for('dashboard'))
+    rid = int(current_user.id)
+    resident = one(ACTIVE_SQL + ' WHERE r.id=%s AND r.active=1', (rid,))
+    if not resident:
+        abort(403)
+    collection = mongo.feedback if feedback_view else mongo.complaints
+    items = list(collection.find({'resident_id': rid}).sort('created_at', -1))
+    return render_template('portal.html', r=resident, feedback_view=feedback_view, items=items)
+
+
+MANAGER_ACTIONS = {
+    'room_add': 'rooms_page', 'room_edit': 'rooms_page', 'resident_add': 'residents_page',
+    'bill_add': 'rent', 'bill_batch': 'rent', 'payment': 'rent', 'deposit': 'rent',
+    'complaint_update': 'complaints_page', 'visitor_add': 'visitors', 'visitor_exit': 'visitors',
+    'leave_add': 'leave', 'leave_return': 'leave',
+    **{name: 'profile' for name in ('resident_edit', 'resident_password', 'transfer', 'moveout', 'reactivate',
+                                  'document_add', 'document_verify', 'document_delete', 'photo', 'photo_delete')}
+}
+RESIDENT_ACTIONS = {'complaint_add': 'portal', 'feedback_add': 'portal_feedback'}
+
+
+@app.post('/action/<action>')
+@login_required
+def mutate(action):
+    allowed = MANAGER_ACTIONS if current_user.manager else RESIDENT_ACTIONS
+    if action not in allowed:
+        abort(403)
+    rid = None
+    target = allowed[action]
+
+    try:
+        if action=='room_add':
+            number=text('number',20).upper(); cap=integer('capacity',2,4); rate=money('rent',True)
+            with sql(True) as c:
+                c.execute('INSERT INTO rooms(number,capacity,rent) VALUES (%s,%s,%s)',(number,cap,rate)); room_id=c.lastrowid
+                c.executemany('INSERT INTO beds(room_id,label) VALUES (%s,%s)',[(room_id,f'B{i}') for i in range(1,cap+1)])
+            detail=f'Room {number} created'
+        elif action=='room_edit':
+            id=integer('id'); number=text('number',20).upper(); status=choice('status',['Active','Maintenance','Archived']); rate=money('rent',True); cap=integer('capacity',2,4)
+            with sql(True) as c:
+                old=require(c,'SELECT * FROM rooms WHERE id=%s',(id,)); occupied=fetch(c,'SELECT COUNT(*) n FROM assignments a JOIN beds b ON a.bed_id=b.id WHERE b.room_id=%s AND a.end_date IS NULL',(id,))['n']
+                if status!='Active' and occupied: raise ValueError('Transfer or move out occupants before maintenance/archive.')
+                if cap<old['capacity']:
+                    c.execute('SELECT id,label FROM beds WHERE room_id=%s',(id,)); extras=[b for b in c.fetchall() if int(b['label'][1:])>cap]
+                    for b in extras:
+                        if fetch(c,'SELECT id FROM assignments WHERE bed_id=%s LIMIT 1',(b['id'],)): raise ValueError('Cannot remove a bed with occupancy history.')
+                        c.execute('DELETE FROM beds WHERE id=%s',(b['id'],))
+                elif cap>old['capacity']: c.executemany('INSERT INTO beds(room_id,label) VALUES (%s,%s)',[(id,f'B{i}') for i in range(old['capacity']+1,cap+1)])
+                c.execute('UPDATE rooms SET number=%s,capacity=%s,rent=%s,status=%s WHERE id=%s',(number,cap,rate,status,id))
+            detail=f'Room {number} updated ({status})'
+        elif action=='resident_add':
+            fields=form_resident(); password=check_password(); joining=day('joining'); bed=integer('bed_id'); ext=profile_fields()
+            if joining>date.today(): raise ValueError('Joining date cannot be in the future.')
+            # Preflight Mongo before making the SQL write. Roll back SQL on upload failure.
+            staged=None; rid=None
+            try:
+                with sql(True) as c:
+                    c.execute('INSERT INTO residents(name,age,gender,phone,email,joining,password_hash) VALUES (%s,%s,%s,%s,%s,%s,%s)',(*fields,joining,password)); rid=c.lastrowid
+                    allocate(c,rid,bed,joining)
+                    staged=upload('photo',rid,'photo')
+                    mongo.profiles.update_one({'resident_id':rid},{'$set':ext},upsert=True)
+            except Exception:
+                if staged: files.delete(staged)
+                if rid: mongo.profiles.delete_one({'resident_id':rid})
+                raise
+            detail=f'{fields[0]} admitted to bed {bed}'
+        elif action in ('resident_edit','resident_password','transfer','moveout','reactivate','document_add','document_verify','document_delete','photo','photo_delete'):
+            rid=integer('rid'); r=res(rid); target='profile'
+            if action=='resident_edit':
+                fields=form_resident(); ext=profile_fields()
+                with sql(True) as c:
+                    c.execute('UPDATE residents SET name=%s,age=%s,gender=%s,phone=%s,email=%s WHERE id=%s',(*fields,rid))
+                mongo.profiles.update_one({'resident_id':rid},{'$set':ext},upsert=True); detail=f'Profile updated: {fields[0]}'
+            elif action=='resident_password':
+                password_hash=check_password()
+                with sql(True) as c:
+                    require(c,'SELECT id FROM residents WHERE id=%s',(rid,))
+                    c.execute('UPDATE residents SET password_hash=%s WHERE id=%s',(password_hash,rid))
+                detail=f'Login password reset for {r["name"]}'
+            elif action in ('transfer','moveout','reactivate'):
+                with sql(True) as c:
+                    current=fetch(c,'SELECT * FROM assignments WHERE resident_id=%s AND end_date IS NULL',(rid,))
+                    if action=='reactivate':
+                        if current: raise ValueError('Resident already allocated.')
+                        allocate(c,rid,integer('bed_id'),date.today()); c.execute('UPDATE residents SET active=1 WHERE id=%s',(rid,))
+                    else:
+                        if not current: raise ValueError('No active assignment.')
+                        c.execute('UPDATE assignments SET end_date=CURDATE() WHERE id=%s',(current['id'],))
+                        if action=='transfer':
+                            bed=integer('bed_id')
+                            if bed==current['bed_id']: raise ValueError('Choose another bed.')
+                            allocate(c,rid,bed,date.today())
+                        else:
+                            c.execute('UPDATE residents SET active=0 WHERE id=%s',(rid,)); c.execute('UPDATE leaves SET actual=GREATEST(CURDATE(),start_date) WHERE resident_id=%s AND actual IS NULL',(rid,)); c.execute('UPDATE visitors SET exit_at=NOW() WHERE resident_id=%s AND exit_at IS NULL',(rid,))
+                detail=f'{r["name"]}: {action}'
+            elif action in ('photo','document_add'):
+                kind='photo' if action=='photo' else 'document'; category='' if kind=='photo' else choice('category',DOC_TYPES)
+                old=list(mongo['fs.files'].find({'metadata.resident_id':rid,'metadata.kind':'photo'})) if kind=='photo' else []
+                new=upload('file',rid,kind,category)
+                if not new: raise ValueError('Select a file.')
+                for f in old: files.delete(f['_id'])
+                detail=f'{kind.title()} uploaded for {r["name"]}'
+            else:
+                id=oid(text('file_id')); kind='photo' if action=='photo_delete' else 'document'
+                f=mongo['fs.files'].find_one({'_id':id,'metadata.resident_id':rid,'metadata.kind':kind})
+                if not f: raise ValueError('File not found.')
+                if action=='document_verify': mongo['fs.files'].update_one({'_id':id},{'$set':{'metadata.verified':choice('verified',['yes','no'])=='yes'}})
+                else: files.delete(id)
+                detail=f'{action.replace("_"," ")}: {r["name"]}'
+        elif action in ('bill_add','bill_batch','payment','deposit'):
+            with sql(True) as c:
+                if action in ('bill_add','bill_batch'):
+                    try: month=date.fromisoformat(text('month',7)+'-01')
+                    except ValueError: raise ValueError('Invalid billing month.')
+                    if action=='bill_add':
+                        rid=integer('rid'); require(c,'SELECT id FROM residents WHERE id=%s',(rid,)); amount=money('amount',True); c.execute('INSERT INTO bills(resident_id,month,amount) VALUES (%s,%s,%s)',(rid,month,amount)); detail=f'Bill created for PG-{rid}'
+                    else:
+                        c.execute('''INSERT INTO bills(resident_id,month,amount) SELECT r.id,%s,rm.rent FROM residents r JOIN assignments a ON a.resident_id=r.id AND a.end_date IS NULL JOIN beds b ON b.id=a.bed_id JOIN rooms rm ON rm.id=b.room_id WHERE r.active=1 AND NOT EXISTS(SELECT 1 FROM bills x WHERE x.resident_id=r.id AND x.month=%s)''',(month,month)); detail=f'{c.rowcount} missing bills generated for {month:%Y-%m}'
+                elif action=='payment':
+                    bill=integer('bill_id'); amount=money('amount'); method=choice('method',METHODS); b=require(c,BILL_SQL+' WHERE b.id=%s',(bill,)); rid=b['resident_id']
+                    if amount>b['due']: raise ValueError('Payment exceeds outstanding rent.')
+                    c.execute('INSERT INTO payments(bill_id,amount,method) VALUES (%s,%s,%s)',(bill,amount,method)); detail=f'Rs. {amount} rent recorded for {b["name"]}'
+                else:
+                    rid=integer('rid'); require(c,'SELECT id FROM residents WHERE id=%s',(rid,)); amount=money('amount'); kind=choice('kind',['Received','Refunded']); method=choice('method',METHODS)
+                    balance=fetch(c,"SELECT COALESCE(SUM(IF(kind='Received',amount,-amount)),0) balance FROM deposits WHERE resident_id=%s",(rid,))['balance']
+                    if kind=='Refunded' and amount>balance: raise ValueError('Refund exceeds held deposit.')
+                    c.execute('INSERT INTO deposits(resident_id,amount,kind,method) VALUES (%s,%s,%s,%s)',(rid,amount,kind,method)); detail=f'Deposit {kind.lower()} Rs. {amount}'
+        elif action in ('complaint_add','feedback_add'):
+            rid = int(current_user.id)
+            r = one(ACTIVE_SQL+' WHERE r.id=%s AND r.active=1',(rid,))
+            if not r: raise ValueError('Resident is not active.')
+            if action=='complaint_add':
+                cid=ObjectId(); category=choice('category',CATEGORIES); priority=choice('priority',['Low','Medium','High']); description=text('description',2000); evidence=upload('evidence',rid,'complaint',complaint_id=str(cid))
+                try: mongo.complaints.insert_one(dict(_id=cid,resident_id=rid,resident=r['name'],room_id=r['room_id'],room=r['room'],category=category,priority=priority,description=description,status='Pending',remarks='',evidence=evidence,created_at=stamp(),resolved_at=None))
+                except Exception:
+                    if evidence: files.delete(evidence)
+                    raise
+                detail=f'{category} complaint submitted by {r["name"]}'
+            else:
+                scores={s:integer('score_'+str(i),1,5) for i,s in enumerate(RATINGS)}; mongo.feedback.insert_one(dict(resident_id=rid,resident=r['name'],scores=scores,comment=text('comment',2000,False),created_at=stamp())); detail=f'Feedback submitted by {r["name"]}'
+        elif action=='complaint_update':
+            cid=oid(text('id')); status=choice('status',['Pending','In progress','Resolved']); remarks=text('remarks',2000,False)
+            if status=='Resolved' and not remarks: raise ValueError('Enter resolution remarks.')
+            old=mongo.complaints.find_one({'_id':cid})
+            if not old: raise ValueError('Complaint not found.')
+            rid=old['resident_id']; mongo.complaints.update_one({'_id':cid},{'$set':{'status':status,'remarks':remarks,'resolved_at':(old.get('resolved_at') or stamp()) if status=='Resolved' else None}}); detail=f'{old["category"]} complaint: {status}'
+        elif action in ('visitor_add','visitor_exit','leave_add','leave_return'):
+            with sql(True) as c:
+                if action in ('visitor_add','leave_add'):
+                    rid=integer('rid'); require(c,'SELECT id FROM residents WHERE id=%s AND active=1',(rid,), 'Resident is not active.')
+                    if action=='visitor_add': c.execute('INSERT INTO visitors(resident_id,name,phone,purpose) VALUES (%s,%s,%s,%s)',(rid,text('name',100),phone('phone'),text('purpose'))); detail=f'Visitor checked in for PG-{rid}'
+                    else:
+                        start=day('start'); expected=day('expected'); reason=text('reason')
+                        if expected<start: raise ValueError('Expected return must be after departure.')
+                        if fetch(c,'SELECT id FROM leaves WHERE resident_id=%s AND actual IS NULL',(rid,)): raise ValueError('An open leave already exists.')
+                        c.execute('INSERT INTO leaves(resident_id,start_date,expected,reason) VALUES (%s,%s,%s,%s)',(rid,start,expected,reason)); detail=f'Leave recorded for PG-{rid}'
+                elif action=='visitor_exit':
+                    id=integer('id'); r=require(c,'SELECT * FROM visitors WHERE id=%s AND exit_at IS NULL',(id,)); rid=r['resident_id']; c.execute('UPDATE visitors SET exit_at=NOW() WHERE id=%s',(id,)); detail=f'Visitor {r["name"]} checked out'
+                else:
+                    id=integer('id'); actual=day('actual'); r=require(c,'SELECT * FROM leaves WHERE id=%s AND actual IS NULL',(id,)); rid=r['resident_id']
+                    if not r['start_date']<=actual<=date.today(): raise ValueError('Return date must be between departure and today.')
+                    c.execute('UPDATE leaves SET actual=%s WHERE id=%s',(actual,id)); detail=f'PG-{rid} returned from leave'
+        else: abort(404)
+        try: log(action.replace('_',' ').title(),detail,rid)
+        except Exception: app.logger.exception('Activity log failed'); flash('Change saved, but activity logging failed. Check MongoDB.','error')
+        else: flash(detail,'success')
+    except ValueError as e: flash(str(e),'error')
+    except Exception:
+        app.logger.exception('Operation failed'); flash('Operation failed. Check database connections or duplicate records; review the record before retrying.','error')
+    return redirect(url_for('profile',rid=rid) if target=='profile' and rid else url_for('residents_page' if target=='profile' else target))
+
+@app.get('/file/<fid>')
+@login_required
+def media(fid):
+    if not ObjectId.is_valid(fid): abort(404)
+    id=ObjectId(fid); f=mongo['fs.files'].find_one({'_id':id})
+    if not f: abort(404)
+    m=f['metadata']
+    if not current_user.manager and (m['resident_id']!=int(current_user.id) or m['kind']!='complaint'): abort(403)
+    return send_file(io.BytesIO(files.get(id).read()),mimetype=m['mime'],download_name=f['filename'],as_attachment=request.args.get('download')=='1')
+
+def pdf_response(buf,c,filename):
+    c.showPage(); c.save(); buf.seek(0); return send_file(buf,mimetype='application/pdf',download_name=filename,as_attachment=True)
+
+@app.get('/receipt/<int:id>')
+@manager_only
+def receipt(id):
+    p=one('SELECT p.*,b.month,b.resident_id,r.name FROM payments p JOIN bills b ON b.id=p.bill_id JOIN residents r ON r.id=b.resident_id WHERE p.id=%s',(id,))
+    if not p: abort(404)
+    buf=io.BytesIO(); c=canvas.Canvas(buf,pagesize=(420,300)); c.setFont('Helvetica-Bold',19); c.drawString(25,260,'SMART PG | Rent receipt'); c.setFont('Helvetica',12)
+    for i,v in enumerate([f'Receipt: PG-R-{id}',f'Resident: {p["name"]}',f'Billing month: {p["month"]:%Y-%m}',f'Amount: INR {p["amount"]:.2f}',f'Method: {p["method"]}',f'Paid: {p["paid_at"]}']): c.drawString(25,225-i*25,v[:65])
+    return pdf_response(buf,c,f'receipt-{id}.pdf')
+
+@app.get('/id-card/<int:rid>')
+@manager_only
+def idcard(rid):
+    r=one(ACTIVE_SQL+' WHERE r.id=%s AND r.active=1',(rid,))
+    if not r: abort(404)
+    buf=io.BytesIO(); c=canvas.Canvas(buf,pagesize=(340,210)); c.setFillColorRGB(.04,.29,.21); c.rect(0,160,340,50,fill=1,stroke=0); c.setFillColorRGB(1,1,1); c.setFont('Helvetica-Bold',16); c.drawString(15,180,'SMART PG | RESIDENT ID'); c.setFillColorRGB(.08,.15,.12)
+    f=photos().get(rid)
+    if f: c.drawImage(ImageReader(io.BytesIO(files.get(ObjectId(f)).read())),15,53,75,95,preserveAspectRatio=True,anchor='c')
+    else: c.rect(15,53,75,95); c.setFont('Helvetica',9); c.drawString(22,95,'No photo')
+    c.setFont('Helvetica-Bold',12); c.drawString(100,137,r['name'][:32]); c.setFont('Helvetica',10)
+    for i,v in enumerate([f'PG-{rid:05}',f'Room: {r["room"]} / {r["bed"]}',f'Joined: {r["joining"]}']): c.drawString(100,116-i*17,v)
+    qr=qrcode.make(url_for('verify_id',rid=rid,_external=True)).convert('RGB'); c.drawImage(ImageReader(qr),248,12,78,78); c.drawString(15,24,'Scan for manager verification')
+    return pdf_response(buf,c,f'PG-{rid:05}-id.pdf')
+
+@app.get('/verify/<int:rid>')
+@manager_only
+def verify_id(rid):
+    r=one(ACTIVE_SQL+' WHERE r.id=%s',(rid,)); return render_template('verify.html',r=r)
+
+@app.errorhandler(403)
+def forbidden(e): return render_template('error.html',message='You do not have permission to view this record.'),403
+@app.errorhandler(413)
+def too_large(e): return render_template('error.html',message='Upload is too large. Maximum file size is 8 MB; total request 12 MB.'),413
+
+if __name__=='__main__':
+    import time
+    require_manager_hash()
+    for attempt in range(12):
+        try:
+            init(); break
+        except Exception:
+            if attempt == 11: raise
+            app.logger.warning('Waiting for database readiness...'); time.sleep(3)
+    app.run(host=os.getenv('HOST','127.0.0.1'),port=int(os.getenv('PORT','5000')),debug=False)
+
+

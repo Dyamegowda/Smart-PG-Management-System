@@ -1,0 +1,19 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import feedback_list with context %}
+{% block title %}Resident feedback{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <h1>Resident feedback</h1>
+    <p>{{ items|length }} submission{{ '' if items|length == 1 else 's' }}</p>
+  </div>
+</div>
+{% if averages %}
+<div class="metrics">
+  {% for name,score in averages.items() %}
+  <article class="card metric"><small>{{ name }}</small><strong>{{ score }} / 5</strong></article>
+  {% endfor %}
+</div>
+{% endif %}
+{{ feedback_list(items) }}
+{% endblock %}

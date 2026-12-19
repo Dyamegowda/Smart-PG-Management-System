@@ -1,0 +1,8 @@
+Flask>=3.0,<4
+Flask-Login>=0.6,<1
+mysql-connector-python>=9,<10
+pymongo>=4.8,<5
+reportlab>=4,<5
+qrcode[pil]>=7.4,<9
+Pillow>=10,<13
+gunicorn>=23,<24; sys_platform != "win32"

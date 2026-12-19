@@ -1,0 +1,33 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import complaint_form, complaints_table, feedback_form, feedback_list with context %}
+{% block title %}{{ 'My feedback' if feedback_view else 'My complaints' }}{% endblock %}
+{% block content %}
+<div class="page-heading">
+  <div>
+    <p class="eyebrow">{{ r.name }} · {{ r.room or 'Unassigned' }}{% if r.bed %} / {{ r.bed }}{% endif %}</p>
+    <h1>{{ 'My feedback' if feedback_view else 'My complaints' }}</h1>
+  </div>
+</div>
+<div class="service-layout">
+  {% if feedback_view %}
+  <section class="card">
+    <h2>Rate your stay</h2>
+    <p>Rate each service from 1 (poor) to 5 (excellent). Your manager can see your ratings and suggestions.</p>
+    {{ feedback_form() }}
+  </section>
+  <section>
+    <h2>Previous feedback</h2>
+    {{ feedback_list(items) }}
+  </section>
+  {% else %}
+  <section class="card">
+    <h2>Report an issue</h2>
+    {{ complaint_form() }}
+  </section>
+  <section>
+    <h2>Complaint history</h2>
+    {{ complaints_table(items) }}
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,47 @@
+CREATE DATABASE IF NOT EXISTS smart_pg CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE smart_pg;
+CREATE TABLE IF NOT EXISTS rooms (
+ id INT AUTO_INCREMENT PRIMARY KEY, number VARCHAR(20) UNIQUE NOT NULL,
+ capacity INT NOT NULL CHECK(capacity IN (2,3,4)), rent DECIMAL(10,2) NOT NULL CHECK(rent>=0),
+ status ENUM('Active','Maintenance','Archived') NOT NULL DEFAULT 'Active'
+);
+CREATE TABLE IF NOT EXISTS beds (
+ id INT AUTO_INCREMENT PRIMARY KEY, room_id INT NOT NULL, label VARCHAR(10) NOT NULL,
+ UNIQUE(room_id,label), FOREIGN KEY(room_id) REFERENCES rooms(id)
+);
+CREATE TABLE IF NOT EXISTS residents (
+ id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL, age INT NOT NULL CHECK(age BETWEEN 16 AND 120),
+ gender VARCHAR(30) NOT NULL, phone VARCHAR(25) NOT NULL, email VARCHAR(150) NOT NULL UNIQUE,
+ joining DATE NOT NULL, password_hash VARCHAR(255) NOT NULL, active BOOLEAN NOT NULL DEFAULT TRUE
+);
+CREATE TABLE IF NOT EXISTS assignments (
+ id INT AUTO_INCREMENT PRIMARY KEY, resident_id INT NOT NULL, bed_id INT NOT NULL,
+ start_date DATE NOT NULL, end_date DATE NULL,
+ active_bed INT GENERATED ALWAYS AS (IF(end_date IS NULL,bed_id,NULL)) STORED UNIQUE,
+ active_resident INT GENERATED ALWAYS AS (IF(end_date IS NULL,resident_id,NULL)) STORED UNIQUE,
+ FOREIGN KEY(resident_id) REFERENCES residents(id), FOREIGN KEY(bed_id) REFERENCES beds(id)
+);
+CREATE TABLE IF NOT EXISTS bills (
+ id INT AUTO_INCREMENT PRIMARY KEY, resident_id INT NOT NULL, month DATE NOT NULL,
+ amount DECIMAL(10,2) NOT NULL CHECK(amount>=0), UNIQUE(resident_id,month), FOREIGN KEY(resident_id) REFERENCES residents(id)
+);
+CREATE TABLE IF NOT EXISTS payments (
+ id INT AUTO_INCREMENT PRIMARY KEY, bill_id INT NOT NULL, amount DECIMAL(10,2) NOT NULL CHECK(amount>0),
+ method ENUM('Cash','UPI','Bank') NOT NULL, paid_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ FOREIGN KEY(bill_id) REFERENCES bills(id)
+);
+CREATE TABLE IF NOT EXISTS deposits (
+ id INT AUTO_INCREMENT PRIMARY KEY, resident_id INT NOT NULL, amount DECIMAL(10,2) NOT NULL CHECK(amount>0),
+ kind ENUM('Received','Refunded') NOT NULL, method ENUM('Cash','UPI','Bank') NOT NULL,
+ created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(resident_id) REFERENCES residents(id)
+);
+CREATE TABLE IF NOT EXISTS visitors (
+ id INT AUTO_INCREMENT PRIMARY KEY, resident_id INT NOT NULL, name VARCHAR(100) NOT NULL,
+ phone VARCHAR(25) NOT NULL, purpose VARCHAR(250) NOT NULL, entry_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ exit_at DATETIME NULL, FOREIGN KEY(resident_id) REFERENCES residents(id)
+);
+CREATE TABLE IF NOT EXISTS leaves (
+ id INT AUTO_INCREMENT PRIMARY KEY, resident_id INT NOT NULL, start_date DATE NOT NULL, expected DATE NOT NULL,
+ actual DATE NULL, reason VARCHAR(250) NOT NULL, FOREIGN KEY(resident_id) REFERENCES residents(id),
+ CHECK(expected>=start_date), CHECK(actual IS NULL OR actual>=start_date)
+);

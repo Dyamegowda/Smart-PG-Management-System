@@ -1,0 +1,50 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-localrootchange}
+      MYSQL_DATABASE: smart_pg
+      MYSQL_USER: pguser
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-localpgchange}
+      TZ: Asia/Kolkata
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+  mongo:
+    image: mongo:7
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: pgadmin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-localmongochange}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  web:
+    build: .
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_USER: pguser
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-localpgchange}
+      MONGO_URI: mongodb://pgadmin:${MONGO_PASSWORD:-localmongochange}@mongo:27017/?authSource=admin
+      PG_MANAGER_HASH: ${PG_MANAGER_HASH:?Set PG_MANAGER_HASH in the environment}
+      SECRET_KEY: ${SECRET_KEY:-local-demo-only-change-this-key-please}
+      TZ: Asia/Kolkata
+      HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:5000:5000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+volumes:
+  mysql_data:
+  mongo_data:

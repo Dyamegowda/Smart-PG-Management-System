@@ -1,0 +1,26 @@
+{% extends 'base.html' %}
+{% block title %}Sign in{% endblock %}
+{% block content %}
+{% set manager = role == 'manager' %}
+<section class="login-card card">
+  <div class="login-title"><span class="mark">PG</span>Smart PG</div>
+  <h1>Sign in</h1>
+  <nav class="role-switch" aria-label="Account type">
+    {% for value,label in [('resident','Resident'), ('manager','Manager')] %}
+      <a href="{{ url_for('signin',role=value) }}" {% if value==role %}aria-current="page"{% endif %}>{{ label }}</a>
+    {% endfor %}
+  </nav>
+  <p>{{ 'Manage rooms, residents and service requests.' if manager else 'Report an issue, track replies and share feedback.' }}</p>
+  <form method="post" action="{{ url_for('signin',role=role) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="role" value="{{ role }}">
+    <label>{{ 'Manager username' if manager else 'Resident email' }}
+      <input type="{{ 'text' if manager else 'email' }}" name="email" required autocomplete="username"
+             value="{{ request.form.get('email','') }}" placeholder="{{ 'Gowda' if manager else 'name@example.com' }}">
+    </label>
+    <label>Password<input type="password" name="password" required autocomplete="current-password"></label>
+    <button>Sign in as {{ role }}</button>
+  </form>
+  {% if not manager %}<small>Use the email and password your manager registered for you.</small>{% endif %}
+</section>
+{% endblock %}
