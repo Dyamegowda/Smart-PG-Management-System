@@ -102,13 +102,17 @@ git push origin main
 
 ## 8. Response time and refresh
 
-The production web server uses two workers with two threads each. Each worker
-reuses a small MySQL connection pool (two connections by default), rather than
-opening a new TLS connection for every query. The dashboard reads four small
-SQL result sets in one checkout and aggregates MongoDB counts and ratings on
-the database. Every page still reads current data; the Refresh button simply
-reloads the open page. Resident photos load as needed and dashboard charts do
-not block the rest of the page while loading.
+The Docker defaults use two Gunicorn workers with two threads each. With
+PG_PRODUCTION=1 each worker can use two lazy read connections and two
+transaction connections. Allow up to eight MySQL connections per running
+instance, plus any laptop or overlapping deployment connections.
+MYSQL_POOL_SIZE sets the capacity of each pool separately.
+
+The dashboard sends four SELECT statements in one request while MongoDB
+reads run in parallel. The read pool uses autocommit and retries a dropped
+connection once. Keep writes in sql(True) for locks and rollback. Dashboard
+and resident history refreshes fetch live data without reloading the page.
+The dashboard Server-Timing header includes mysql duration within app duration.
 
 To measure the actual deployed response time, open Chrome DevTools > Network,
 select the page's document request, and check the Timing tab (Waiting/TTFB) and

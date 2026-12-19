@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
 import qrcode
-from db import grouped_reads, sql, query, one, mongo, files, stamp, init
+from db import read_batch, sql, query, one, mongo, files, stamp, init
 from manager_auth import MANAGER_USERNAME, manager_hash, require_manager_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -95,6 +95,8 @@ def security_headers(r):
         r.headers['Cache-Control'] = 'public, max-age=86400'
     if hasattr(g, 'request_started'):
         r.headers['Server-Timing'] = f'app;dur={(perf_counter()-g.request_started)*1000:.1f}'
+    if hasattr(g, 'sql_ms'):
+        r.headers['Server-Timing'] += f', mysql;dur={g.sql_ms:.1f}'
     return r
 
 def text(k, limit=250, required=True):
@@ -153,9 +155,10 @@ BED_SQL='''SELECT b.id,b.label,rm.id room_id,rm.number room,rm.status,a.resident
 BILL_SQL='''SELECT b.id,b.resident_id,r.name,b.month,b.amount,COALESCE(p.paid,0) paid,b.amount-COALESCE(p.paid,0) due FROM bills b JOIN residents r ON r.id=b.resident_id LEFT JOIN (SELECT bill_id,SUM(amount) paid FROM payments GROUP BY bill_id) p ON p.bill_id=b.id'''
 HISTORY_SQL='''SELECT a.resident_id,r.name,rm.number room,b.label bed,a.start_date,a.end_date FROM assignments a JOIN residents r ON r.id=a.resident_id JOIN beds b ON b.id=a.bed_id JOIN rooms rm ON rm.id=b.room_id'''
 
-def resident_rows(): return query(ACTIVE_SQL+' ORDER BY r.active DESC,r.name')
-def bed_rows(): return query(BED_SQL+' ORDER BY rm.number,b.label')
-def available(): return query(BED_SQL+" WHERE rm.status='Active' AND a.id IS NULL ORDER BY rm.number,b.label")
+RESIDENT_LIST = ACTIVE_SQL+' ORDER BY r.active DESC,r.name'
+FREE_BEDS = BED_SQL+" WHERE rm.status='Active' AND a.id IS NULL ORDER BY rm.number,b.label"
+
+
 def latest_photo(rid):
     photo = mongo['fs.files'].find_one({'metadata.kind':'photo', 'metadata.resident_id':rid},
                                        {'_id':1}, sort=[('uploadDate', -1)])
@@ -281,24 +284,25 @@ def dashboard():
     today = date.today()
     tasks = [_dashboard_io.submit(fn) for fn in
              (complaint_counts, rating_summary, verified_categories, recent_activity)]
-    # Four small SQL result sets on one pooled connection instead of six
-    # separate TLS connections and fetching every resident, bed and bill.
-    with sql() as c:
-        occupancy = fetch(c, """SELECT (SELECT COUNT(*) FROM rooms WHERE status<>'Archived') room_count,
+    # One outbound request, with values bound separately by the driver.
+    sql_start = perf_counter()
+    counts, active, totals, payments = read_batch([
+        """SELECT (SELECT COUNT(*) FROM rooms WHERE status<>'Archived') room_count,
             COUNT(*) total_beds, COALESCE(SUM(a.resident_id IS NOT NULL),0) occupied,
             COALESCE(SUM(a.resident_id IS NULL AND rm.status='Active'),0) vacant
             FROM beds b JOIN rooms rm ON rm.id=b.room_id
-            LEFT JOIN assignments a ON a.active_bed=b.id WHERE rm.status<>'Archived'""")
-        c.execute("""SELECT r.id, EXISTS(SELECT 1 FROM leaves l WHERE l.resident_id=r.id
+            LEFT JOIN assignments a ON a.active_bed=b.id WHERE rm.status<>'Archived'""",
+        """SELECT r.id, EXISTS(SELECT 1 FROM leaves l WHERE l.resident_id=r.id
             AND l.start_date<=CURDATE() AND (l.actual IS NULL OR l.actual>CURDATE())) onleave
-            FROM residents r WHERE r.active=1""")
-        active = c.fetchall()
-        due = fetch(c, """SELECT COALESCE(SUM(b.amount-COALESCE(p.paid,0)),0) due
+            FROM residents r WHERE r.active=1""",
+        """SELECT COALESCE(SUM(b.amount-COALESCE(p.paid,0)),0) due
             FROM bills b LEFT JOIN (SELECT bill_id,SUM(amount) paid FROM payments GROUP BY bill_id) p
-            ON p.bill_id=b.id WHERE b.month<=%s""", (today,))['due']
-        c.execute("SELECT DATE_FORMAT(paid_at,'%Y-%m') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12")
-        payments = c.fetchall()[::-1]
-
+            ON p.bill_id=b.id WHERE b.month<=%s""",
+        "SELECT DATE_FORMAT(paid_at,'%Y-%m') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12"
+    ], (today,))
+    occupancy, due = counts[0], totals[0]['due']
+    payments.reverse()
+    g.sql_ms = (perf_counter() - sql_start) * 1000
     complaints, feedback, verified, logs = (task.result() for task in tasks)
     pending_docs = sum(not set(DOC_TYPES[:3]).issubset(verified.get(r['id'], set())) for r in active)
     onleave = sum(bool(r['onleave']) for r in active)
@@ -310,28 +314,38 @@ def dashboard():
 
 @app.get('/rooms')
 @manager_only
-@grouped_reads
-def rooms_page(): return render_template('rooms.html',rooms=query('SELECT * FROM rooms ORDER BY number'),beds=bed_rows(),photos=photos(),history=query(HISTORY_SQL+' ORDER BY a.id DESC'),rates=RATES)
+def rooms_page():
+    pictures = _dashboard_io.submit(photos)
+    rooms, beds, history = read_batch(['SELECT * FROM rooms ORDER BY number',
+        BED_SQL+' ORDER BY rm.number,b.label', HISTORY_SQL+' ORDER BY a.id DESC'])
+    return render_template('rooms.html', rooms=rooms, beds=beds, photos=pictures.result(), history=history, rates=RATES)
 
 @app.get('/residents')
 @manager_only
-@grouped_reads
 def residents_page():
-    rows=resident_rows(); q=request.args.get('q','').lower().strip()
+    pictures = _dashboard_io.submit(photos)
+    categories = _dashboard_io.submit(verified_categories)
+    rows, beds = read_batch([RESIDENT_LIST, FREE_BEDS])
+    q=request.args.get('q','').lower().strip()
     if q: rows=[r for r in rows if any(q in str(r.get(k) or '').lower() for k in ('name','phone','email','room','id'))]
-    verified = verified_categories()
+    verified = categories.result()
     required = set(DOC_TYPES[:3])
     pending = {r['id'] for r in rows if not required.issubset(verified.get(r['id'], set()))}
-    return render_template('residents.html',rows=rows,beds=available(),photos=photos(),q=q,pending=pending)
+    return render_template('residents.html',rows=rows,beds=beds,photos=pictures.result(),q=q,pending=pending)
 
 @app.get('/residents/<int:rid>')
 @manager_only
-@grouped_reads
 def profile(rid):
-    r=one(ACTIVE_SQL+' WHERE r.id=%s',(rid,))
-    if not r: abort(404)
-    p=mongo.profiles.find_one({'resident_id':rid}) or {}; docs=list(mongo['fs.files'].find({'metadata.resident_id':rid,'metadata.kind':'document'}).sort('uploadDate',-1));
-    return render_template('profile.html',r=r,p=p,docs=docs,photo=latest_photo(rid),beds=available(),history=query(HISTORY_SQL+' WHERE a.resident_id=%s ORDER BY a.id DESC',(rid,)),missing=[d for d in DOC_TYPES[:3] if not any(f['metadata']['category']==d and f['metadata']['verified'] for f in docs)])
+    info = _dashboard_io.submit(mongo.profiles.find_one, {'resident_id':rid})
+    picture = _dashboard_io.submit(latest_photo, rid)
+    documents = _dashboard_io.submit(lambda: list(mongo['fs.files'].find(
+        {'metadata.resident_id':rid,'metadata.kind':'document'}).sort('uploadDate',-1)))
+    rows, beds, history = read_batch([ACTIVE_SQL+' WHERE r.id=%s', FREE_BEDS,
+        HISTORY_SQL+' WHERE a.resident_id=%s ORDER BY a.id DESC'], (rid, rid))
+    if not rows: abort(404)
+    docs = documents.result()
+    return render_template('profile.html',r=rows[0],p=info.result() or {},docs=docs,
+                           photo=picture.result(),beds=beds,history=history,missing=[d for d in DOC_TYPES[:3] if not any(f['metadata']['category']==d and f['metadata']['verified'] for f in docs)])
 
 PAGE_SIZE = 50
 
@@ -351,18 +365,18 @@ def page_links(rows, offset, **filters):
 
 @app.get('/rent')
 @manager_only
-@grouped_reads
 def rent():
     offset = page_offset()
-    payments = query("""SELECT p.*,b.month,r.name FROM payments p JOIN bills b ON p.bill_id=b.id
-                        JOIN residents r ON r.id=b.resident_id ORDER BY p.id DESC LIMIT %s OFFSET %s""",
-                     (PAGE_SIZE+1, offset))
-    deposits = query('SELECT d.*,r.name FROM deposits d JOIN residents r ON r.id=d.resident_id ORDER BY d.id DESC')
+    payments, deposits, residents, bills = read_batch([
+        """SELECT p.*,b.month,r.name FROM payments p JOIN bills b ON p.bill_id=b.id
+           JOIN residents r ON r.id=b.resident_id ORDER BY p.id DESC LIMIT %s OFFSET %s""",
+        'SELECT d.*,r.name FROM deposits d JOIN residents r ON r.id=d.resident_id ORDER BY d.id DESC',
+        RESIDENT_LIST, BILL_SQL+' ORDER BY b.month DESC,r.name'], (PAGE_SIZE+1, offset))
     balances = {}
     for d in deposits:
         rid = d['resident_id']
         balances[rid] = balances.get(rid, 0) + (d['amount'] if d['kind']=='Received' else -d['amount'])
-    return render_template('rent.html', residents=resident_rows(), bills=query(BILL_SQL+' ORDER BY b.month DESC,r.name'),
+    return render_template('rent.html', residents=residents, bills=bills,
                            payments=payments[:PAGE_SIZE], deposits=deposits, balances=balances,
                            **page_links(payments, offset))
 
@@ -380,10 +394,12 @@ def complaints_page():
     if category: filters['category']=category
     if room.isdigit(): filters['room_id']=int(room)
     offset = page_offset()
-    rows = history_page(mongo.complaints, filters, offset)
+    history = _dashboard_io.submit(history_page, mongo.complaints, filters, offset)
+    rooms = query('SELECT id,number FROM rooms ORDER BY number')
+    rows = history.result()
     choices = dict(status=status, category=category, room=room)
     return render_template('complaints.html', items=rows[:PAGE_SIZE],
-                           rooms=query('SELECT id,number FROM rooms ORDER BY number'),
+                           rooms=rooms,
                            **choices, **page_links(rows, offset, **choices))
 
 @app.get('/feedback')
@@ -404,13 +420,15 @@ def activity():
 
 @app.get('/visitors')
 @manager_only
-@grouped_reads
-def visitors(): return render_template('visitors.html',residents=resident_rows(),items=query('SELECT v.*,r.name resident FROM visitors v JOIN residents r ON r.id=v.resident_id ORDER BY v.id DESC'))
+def visitors():
+    residents, items = read_batch([RESIDENT_LIST, 'SELECT v.*,r.name resident FROM visitors v JOIN residents r ON r.id=v.resident_id ORDER BY v.id DESC'])
+    return render_template('visitors.html', residents=residents, items=items)
 
 @app.get('/leave')
 @manager_only
-@grouped_reads
-def leave(): return render_template('leave.html',residents=resident_rows(),items=query('SELECT l.*,r.name resident FROM leaves l JOIN residents r ON r.id=l.resident_id ORDER BY l.id DESC'))
+def leave():
+    residents, items = read_batch([RESIDENT_LIST, 'SELECT l.*,r.name resident FROM leaves l JOIN residents r ON r.id=l.resident_id ORDER BY l.id DESC'])
+    return render_template('leave.html', residents=residents, items=items)
 
 @app.get('/portal/feedback')
 @login_required

@@ -52,12 +52,12 @@ class DashboardTests(unittest.TestCase):
         ]
         mongo.activity.find.return_value.sort.return_value.limit.return_value = []
         with web.app.test_request_context('/'), patch.object(web, 'current_user', MagicMock(manager=True)), \
-                patch.object(web, 'sql') as checkout, patch.object(web, 'mongo', mongo), \
+                patch.object(web, 'read_batch') as checkout, patch.object(web, 'mongo', mongo), \
                 patch.object(web, 'render_template') as render:
-            checkout.return_value.__enter__.return_value = cursor
+            checkout.return_value = [[cursor.fetchone()], cursor.fetchall(), [cursor.fetchone()], cursor.fetchall()]
             web.dashboard.__wrapped__()
-            checkout.assert_called_once_with()
-            self.assertEqual(cursor.execute.call_count, 4)
+            checkout.assert_called_once()
+            self.assertEqual(len(checkout.call_args.args[0]), 4)
             _, kwargs = render.call_args
         stats = dict(kwargs['stats'])
         self.assertEqual(stats['Rooms'], 3)
@@ -95,8 +95,8 @@ class DashboardTests(unittest.TestCase):
         mongo.activity.find.return_value.sort.return_value.limit.return_value = []
         synthetic = 'synthetic-session-test'
         with web.app.test_client() as client, patch.object(web, 'manager_hash', return_value=synthetic), \
-                patch.object(web, 'sql') as checkout, patch.object(web, 'mongo', mongo):
-            checkout.return_value.__enter__.return_value = cursor
+                patch.object(web, 'read_batch') as checkout, patch.object(web, 'mongo', mongo):
+            checkout.return_value = [[cursor.fetchone()], cursor.fetchall(), [cursor.fetchone()], cursor.fetchall()]
             with client.session_transaction() as session:
                 session['_user_id'] = 'manager'
                 session['auth_version'] = web.auth_version('manager', synthetic)

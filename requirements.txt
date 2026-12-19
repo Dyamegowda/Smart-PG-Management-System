@@ -1,6 +1,6 @@
 Flask>=3.0,<4
 Flask-Login>=0.6,<1
-mysql-connector-python>=9,<10
+mysql-connector-python>=9.2,<10
 pymongo>=4.8,<5
 reportlab>=4,<5
 qrcode[pil]>=7.4,<9

@@ -1,5 +1,6 @@
-from contextvars import ContextVar
-from functools import wraps
+from queue import LifoQueue
+from contextlib import suppress
+import mysql.connector
 import os
 import atexit
 import tempfile
@@ -76,29 +77,65 @@ def sql(write=False):
             finally:
                 conn.close()
 
-_page_cursor = ContextVar('page_cursor', default=None)
+# Only fixed SELECTs use this pool. Each slot owns a buffered cursor and
+# its connection. Writes continue to use the resetting transaction pool.
+def read_slots(size):
+    slots = LifoQueue(maxsize=size)
+    for _ in range(size):
+        slots.put(None)
+    return slots
 
 
-def grouped_reads(view):
-    """Share one buffered cursor only within an authenticated read-only view."""
-    @wraps(view)
-    def wrapped(*args, **kwargs):
-        with sql() as cursor:
-            token = _page_cursor.set(cursor)
-            try:
-                return view(*args, **kwargs)
-            finally:
-                _page_cursor.reset(token)
-    return wrapped
+_reads = read_slots(max(1, int(os.getenv('MYSQL_POOL_SIZE', '2' if os.getenv('PG_PRODUCTION') == '1' else '5'))))
+
+
+def open_reader():
+    conn = mysql.connector.connect(
+        host=os.getenv('MYSQL_HOST','127.0.0.1'), port=int(os.getenv('MYSQL_PORT','3306')),
+        user=os.getenv('MYSQL_USER','root'), password=os.getenv('MYSQL_PASSWORD',''),
+        database=os.getenv('MYSQL_DB','smart_pg'), connection_timeout=10,
+        autocommit=True, **mysql_tls_options())
+    try:
+        return conn, conn.cursor(dictionary=True, buffered=True)
+    except Exception:
+        conn.close()
+        raise
+
+
+def read_batch(statements, args=()):
+    """Send trusted SELECTs together. Only parameters can contain user input."""
+    if not statements or any(not q.lstrip().upper().startswith('SELECT ') or ';' in q for q in statements):
+        raise ValueError('Expected individual SELECT statements')
+    statement = '; '.join(statements)
+    for attempt in range(2):
+        slot = _reads.get(timeout=10)
+        reused = slot is not None
+        try:
+            if slot is None:
+                slot = open_reader()
+            cursor = slot[1]
+            cursor.execute(statement, args)
+            results = [cursor.fetchall()]
+            while cursor.nextset():
+                results.append(cursor.fetchall())
+            if len(results) != len(statements):
+                raise RuntimeError('Incomplete MySQL read')
+            return results
+        except Exception as exc:
+            if slot is not None:
+                with suppress(Exception):
+                    slot[0].close()
+                slot = None
+            # Retry a dropped idle connection once, never replay a write.
+            if attempt or not reused or getattr(exc, 'errno', None) not in (2006, 2013, 2055, 4031):
+                raise
+        finally:
+            _reads.put(slot)
 
 
 def query(statement, args=()):
-    cursor = _page_cursor.get()
-    if cursor is not None:
-        cursor.execute(statement, args)
-        return cursor.fetchall()
-    with sql() as c:
-        c.execute(statement,args); return c.fetchall()
+    return read_batch([statement], args)[0]
+
 
 def one(statement,args=()):
     rows=query(statement,args); return rows[0] if rows else None
