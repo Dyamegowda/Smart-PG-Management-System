@@ -5,7 +5,8 @@ from pathlib import Path
 from functools import lru_cache
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import mysql.connector
+from threading import Lock
+from mysql.connector.pooling import MySQLConnectionPool
 from pymongo import MongoClient, ASCENDING
 from gridfs import GridFS
 
@@ -29,14 +30,32 @@ def mysql_tls_options():
     return {}
 
 
+_pool = None
+_pool_lock = Lock()
+
+
 def connect():
-    return mysql.connector.connect(host=os.getenv('MYSQL_HOST','127.0.0.1'), port=int(os.getenv('MYSQL_PORT','3306')),
-        user=os.getenv('MYSQL_USER','root'), password=os.getenv('MYSQL_PASSWORD',''), database=os.getenv('MYSQL_DB','smart_pg'), connection_timeout=10, **mysql_tls_options())
+    # One pool per Gunicorn worker. The default production worker has two
+    # threads, so two connections per worker are enough for the web routes.
+    # Every returned connection is reset before another request can use it.
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                size = int(os.getenv('MYSQL_POOL_SIZE', '2' if os.getenv('PG_PRODUCTION') == '1' else '5'))
+                _pool = MySQLConnectionPool(
+                    pool_name='smart_pg', pool_size=size, pool_reset_session=True,
+                    host=os.getenv('MYSQL_HOST','127.0.0.1'), port=int(os.getenv('MYSQL_PORT','3306')),
+                    user=os.getenv('MYSQL_USER','root'), password=os.getenv('MYSQL_PASSWORD',''),
+                    database=os.getenv('MYSQL_DB','smart_pg'), connection_timeout=10,
+                    **mysql_tls_options())
+    return _pool.get_connection()
 
 @contextmanager
 def sql(write=False):
-    conn=connect(); cur=conn.cursor(dictionary=True, buffered=True); locked=False
+    conn=connect(); cur=None; locked=False
     try:
+        cur=conn.cursor(dictionary=True, buffered=True)
         if write:
             cur.execute("SELECT GET_LOCK('smart_pg_write_v1', 10) AS ok")
             locked=cur.fetchone()['ok']==1
@@ -46,9 +65,14 @@ def sql(write=False):
     except Exception:
         conn.rollback(); raise
     finally:
-        if locked:
-            cur.execute("SELECT RELEASE_LOCK('smart_pg_write_v1')"); cur.fetchone()
-        cur.close(); conn.close()
+        try:
+            if locked:
+                cur.execute("SELECT RELEASE_LOCK('smart_pg_write_v1')"); cur.fetchone()
+        finally:
+            try:
+                if cur is not None: cur.close()
+            finally:
+                conn.close()
 
 def query(statement, args=()):
     with sql() as c:

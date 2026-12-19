@@ -100,6 +100,27 @@ git commit -m "Update Smart PG features"
 git push origin main
 ```
 
+## 8. Response time and refresh
+
+The production web server uses two workers with two threads each. Each worker
+reuses a small MySQL connection pool (two connections by default), rather than
+opening a new TLS connection for every query. The dashboard reads four small
+SQL result sets in one checkout and aggregates MongoDB counts and ratings on
+the database. Every page still reads current data; the Refresh button simply
+reloads the open page. Resident photos load as needed and dashboard charts do
+not block the rest of the page while loading.
+
+To measure the actual deployed response time, open Chrome DevTools > Network,
+select the page's document request, and check the Timing tab (Waiting/TTFB) and
+the `Server-Timing: app;dur=...` response header. The latter measures Flask's
+server-side processing in milliseconds. Compare several refreshes before and
+after deployment, separately from the first/cold request.
+
+If it remains slow, check deployment resource usage and the geographic regions
+of the Flask, MySQL and MongoDB services. Keeping them near one another reduces
+database network latency. Do not change regions, database access rules, plans,
+or increase worker/pool counts without checking the limits and connectivity.
+
 Railway automatically deploys new commits when GitHub autodeploy is enabled. Application data changes are shared immediately through the cloud databases and become visible in both portals on refresh without a Git commit. Code changes made elsewhere on GitHub can be pulled locally with `git pull origin main`.
 
 The cloud accounts, repository, migrated data and public URL must be configured and verified before this is a live deployment.

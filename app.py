@@ -2,7 +2,8 @@ import os, io, secrets, re, hmac
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, abort, send_file, session
+from time import perf_counter
+from flask import Flask, render_template, request, redirect, url_for, flash, abort, send_file, session, g
 from flask_login import LoginManager, UserMixin, login_user, logout_user, current_user, login_required
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -68,12 +69,15 @@ def globals_():
 
 @app.before_request
 def csrf_check():
+    g.request_started = perf_counter()
     if request.method=='POST' and not hmac.compare_digest(session.get('csrf','!').encode(),request.form.get('csrf','?').encode()): abort(400,'Invalid form token; reload the page.')
 
 @app.after_request
 def security_headers(r):
     r.headers['X-Content-Type-Options']='nosniff'; r.headers['X-Frame-Options']='DENY'
     if request.endpoint!='static': r.headers['Cache-Control']='no-store'
+    if hasattr(g, 'request_started'):
+        r.headers['Server-Timing'] = f'app;dur={(perf_counter()-g.request_started)*1000:.1f}'
     return r
 
 def text(k, limit=250, required=True):
@@ -221,13 +225,42 @@ def signout():
 @login_required
 def dashboard():
     if not current_user.manager: return redirect(url_for('portal'))
-    rooms=query("SELECT * FROM rooms WHERE status<>'Archived'"); beds=bed_rows(); rr=resident_rows(); bills=query(BILL_SQL)
-    payments=query('SELECT DATE_FORMAT(paid_at,\'%Y-%m\') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12')[::-1]
-    current=date.today().strftime('%Y-%m'); active=[r for r in rr if r['active']]; active_ids={r['id'] for r in active}; complaints=list(mongo.complaints.find()); feedback=list(mongo.feedback.find()); docs=list(mongo['fs.files'].find({'metadata.kind':'document'})); leaves=query('SELECT DISTINCT resident_id FROM leaves WHERE start_date<=CURDATE() AND (actual IS NULL OR actual>CURDATE())')
-    onleave=len(active_ids & {r['resident_id'] for r in leaves}); pending_docs=sum(1 for r in active if not set(DOC_TYPES[:3]).issubset({d['metadata']['category'] for d in docs if d['metadata']['resident_id']==r['id'] and d['metadata']['verified']}))
-    active_beds=[b for b in beds if b['status']!='Archived']; occupied=sum(b['resident_id'] is not None for b in active_beds); vacant=sum(b['resident_id'] is None and b['status']=='Active' for b in active_beds)
-    stats=[('Rooms',len(rooms)),('Total beds',len(active_beds)),('Current residents',len(active)),('Vacant beds',vacant),('Monthly collection','₹'+f"{next((float(p['total']) for p in payments if p['m']==current),0):,.2f}"),('Pending rent','₹'+f"{sum(float(b['due']) for b in bills if b['month']<=date.today()):,.2f}"),('Pending complaints',sum(c['status']!='Resolved' for c in complaints)),('Residents with pending documents',pending_docs),('Residents on leave',onleave),('Food headcount',len(active)-onleave),('Average feedback',f"{sum(f['scores']['Overall'] for f in feedback)/len(feedback):.1f}/5" if feedback else '—')]
-    charts=[dict(title='Monthly revenue',labels=[p['m'] for p in payments],values=[float(p['total']) for p in payments]),dict(title='Occupancy',labels=['Occupied','Available','Unavailable'],values=[occupied,vacant,len(active_beds)-occupied-vacant]),dict(title='Complaints',labels=['Pending','In progress','Resolved'],values=[sum(c['status']==s for c in complaints) for s in ['Pending','In progress','Resolved']]),dict(title='Feedback / 5',labels=RATINGS,values=[round(sum(f['scores'][s] for f in feedback)/len(feedback),2) if feedback else 0 for s in RATINGS])]
+    today = date.today()
+    # Four small SQL result sets on one pooled connection instead of six
+    # separate TLS connections and fetching every resident, bed and bill.
+    with sql() as c:
+        occupancy = fetch(c, """SELECT (SELECT COUNT(*) FROM rooms WHERE status<>'Archived') room_count,
+            COUNT(*) total_beds, COALESCE(SUM(a.resident_id IS NOT NULL),0) occupied,
+            COALESCE(SUM(a.resident_id IS NULL AND rm.status='Active'),0) vacant
+            FROM beds b JOIN rooms rm ON rm.id=b.room_id
+            LEFT JOIN assignments a ON a.active_bed=b.id WHERE rm.status<>'Archived'""")
+        c.execute("""SELECT r.id, EXISTS(SELECT 1 FROM leaves l WHERE l.resident_id=r.id
+            AND l.start_date<=CURDATE() AND (l.actual IS NULL OR l.actual>CURDATE())) onleave
+            FROM residents r WHERE r.active=1""")
+        active = c.fetchall()
+        due = fetch(c, """SELECT COALESCE(SUM(b.amount-COALESCE(p.paid,0)),0) due
+            FROM bills b LEFT JOIN (SELECT bill_id,SUM(amount) paid FROM payments GROUP BY bill_id) p
+            ON p.bill_id=b.id WHERE b.month<=%s""", (today,))['due']
+        c.execute("SELECT DATE_FORMAT(paid_at,'%Y-%m') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12")
+        payments = c.fetchall()[::-1]
+
+    # Aggregate only the counts/scores required for the overview. No private
+    # descriptions, names or uploaded file data are loaded here unnecessarily.
+    complaints = {d['_id']: d['n'] for d in mongo.complaints.aggregate([
+        {'$group': {'_id': '$status', 'n': {'$sum': 1}}}])}
+    feedback = next(iter(mongo.feedback.aggregate([
+        {'$group': {'_id': None, 'n': {'$sum': 1}, **{s: {'$avg': '$scores.'+s} for s in RATINGS}}}])), None)
+    verified = {}
+    for doc in mongo['fs.files'].find({'metadata.kind':'document', 'metadata.verified':True},
+            {'_id':0, 'metadata.resident_id':1, 'metadata.category':1}):
+        meta = doc['metadata']
+        verified.setdefault(meta['resident_id'], set()).add(meta['category'])
+    pending_docs = sum(not set(DOC_TYPES[:3]).issubset(verified.get(r['id'], set())) for r in active)
+    onleave = sum(bool(r['onleave']) for r in active)
+    occupied, vacant, beds = (int(occupancy[k]) for k in ('occupied','vacant','total_beds'))
+    monthly = next((p['total'] for p in payments if p['m']==today.strftime('%Y-%m')), 0)
+    stats=[('Rooms',occupancy['room_count']),('Total beds',beds),('Current residents',len(active)),('Vacant beds',vacant),('Monthly collection',f"₹{monthly:,.2f}"),('Pending rent',f"₹{due:,.2f}"),('Pending complaints',sum(n for status,n in complaints.items() if status!='Resolved')),('Residents with pending documents',pending_docs),('Residents on leave',onleave),('Food headcount',len(active)-onleave),('Average feedback',f"{feedback['Overall']:.1f}/5" if feedback else '-')]
+    charts=[dict(title='Monthly revenue',labels=[p['m'] for p in payments],values=[float(p['total']) for p in payments]),dict(title='Occupancy',labels=['Occupied','Available','Unavailable'],values=[occupied,vacant,beds-occupied-vacant]),dict(title='Complaints',labels=['Pending','In progress','Resolved'],values=[complaints.get(s,0) for s in ['Pending','In progress','Resolved']]),dict(title='Feedback / 5',labels=RATINGS,values=[round(feedback[s],2) if feedback else 0 for s in RATINGS])]
     return render_template('dashboard.html',stats=stats,charts=charts,logs=list(mongo.activity.find().sort('created_at',-1).limit(8)))
 
 @app.get('/rooms')

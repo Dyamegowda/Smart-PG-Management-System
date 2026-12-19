@@ -35,7 +35,7 @@
 {% endif %}
 <main class="{{ 'login-main' if not current_user.is_authenticated else '' }}">
   {% if current_user.is_authenticated %}
-  <header class="top"><span>{{ 'MANAGER' if manager else 'RESIDENT' }} PORTAL</span><span>{{ today }}</span></header>
+  <header class="top"><span>{{ 'MANAGER' if manager else 'RESIDENT' }} PORTAL</span><div class="top-tools"><span>{{ today }}</span><button type="button" class="secondary refresh-button" onclick="this.disabled=true;this.textContent='Refreshing…';window.location.reload()">Refresh</button></div></header>
   {% endif %}
   {% for category,message in get_flashed_messages(with_categories=true) %}
     <div class="flash {{category}}" role="status">{{ message }}</div>
