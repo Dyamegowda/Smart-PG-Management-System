@@ -12,5 +12,5 @@ if errorlevel 1 (
     "%PGPY%" -m pip install -r requirements.txt
     if errorlevel 1 exit /b 1
 )
-"%PGPY%" start_pg.py
+"%PGPY%" start_pg.py %*
 
