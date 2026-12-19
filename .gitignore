@@ -12,3 +12,4 @@ instance/
 *.key
 *.dump
 backups/
+*.env

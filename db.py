@@ -1,3 +1,5 @@
+from contextvars import ContextVar
+from functools import wraps
 import os
 import atexit
 import tempfile
@@ -74,7 +76,27 @@ def sql(write=False):
             finally:
                 conn.close()
 
+_page_cursor = ContextVar('page_cursor', default=None)
+
+
+def grouped_reads(view):
+    """Share one buffered cursor only within an authenticated read-only view."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        with sql() as cursor:
+            token = _page_cursor.set(cursor)
+            try:
+                return view(*args, **kwargs)
+            finally:
+                _page_cursor.reset(token)
+    return wrapped
+
+
 def query(statement, args=()):
+    cursor = _page_cursor.get()
+    if cursor is not None:
+        cursor.execute(statement, args)
+        return cursor.fetchall()
     with sql() as c:
         c.execute(statement,args); return c.fetchall()
 

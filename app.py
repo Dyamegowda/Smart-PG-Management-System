@@ -1,3 +1,6 @@
+from hashlib import sha256
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import os, io, secrets, re, hmac
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -12,11 +15,15 @@ from PIL import Image, ImageOps
 from reportlab.pdfgen import canvas
 from reportlab.lib.utils import ImageReader
 import qrcode
-from db import sql, query, one, mongo, files, stamp, init
+from db import grouped_reads, sql, query, one, mongo, files, stamp, init
 from manager_auth import MANAGER_USERNAME, manager_hash, require_manager_hash
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 app=Flask(__name__)
+app.jinja_env.globals['assets'] = {
+    name: sha256((Path(app.static_folder) / name).read_bytes()).hexdigest()[:12]
+    for name in ('style.css', 'refresh.js')
+}
 app.config.update(SECRET_KEY=os.getenv('SECRET_KEY') or secrets.token_hex(32), MAX_CONTENT_LENGTH=12*1024*1024,
                   SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
 if os.getenv('PG_PRODUCTION') == '1':
@@ -49,6 +56,14 @@ def load_user(uid):
     if uid=='manager':
         if session_matches(uid, manager_hash()): return User(uid,MANAGER_USERNAME,True)
     if uid.isdigit():
+        if request.endpoint in ('portal', 'portal_feedback'):
+            statement = ACTIVE_SQL.replace('SELECT r.id,', 'SELECT r.password_hash,r.id,', 1)
+            r = one(statement + ' WHERE r.id=%s AND r.active=1', (int(uid),))
+            if r and session_matches(uid, r.pop('password_hash')):
+                g.portal_resident = r
+                return User(r['id'], r['name'])
+            session.pop('auth_version', None)
+            return None
         r=one('SELECT id,name,password_hash FROM residents WHERE id=%s AND active=1',(int(uid),))
         if r and session_matches(uid,r['password_hash']): return User(r['id'],r['name'])
     session.pop('auth_version', None)
@@ -76,6 +91,8 @@ def csrf_check():
 def security_headers(r):
     r.headers['X-Content-Type-Options']='nosniff'; r.headers['X-Frame-Options']='DENY'
     if request.endpoint!='static': r.headers['Cache-Control']='no-store'
+    elif request.args.get('v') and r.status_code == 200:
+        r.headers['Cache-Control'] = 'public, max-age=86400'
     if hasattr(g, 'request_started'):
         r.headers['Server-Timing'] = f'app;dur={(perf_counter()-g.request_started)*1000:.1f}'
     return r
@@ -139,9 +156,15 @@ HISTORY_SQL='''SELECT a.resident_id,r.name,rm.number room,b.label bed,a.start_da
 def resident_rows(): return query(ACTIVE_SQL+' ORDER BY r.active DESC,r.name')
 def bed_rows(): return query(BED_SQL+' ORDER BY rm.number,b.label')
 def available(): return query(BED_SQL+" WHERE rm.status='Active' AND a.id IS NULL ORDER BY rm.number,b.label")
+def latest_photo(rid):
+    photo = mongo['fs.files'].find_one({'metadata.kind':'photo', 'metadata.resident_id':rid},
+                                       {'_id':1}, sort=[('uploadDate', -1)])
+    return str(photo['_id']) if photo else None
+
+
 def photos():
     d={}
-    for f in mongo['fs.files'].find({'metadata.kind':'photo'}).sort('uploadDate',1): d[f['metadata']['resident_id']]=str(f['_id'])
+    for f in mongo['fs.files'].find({'metadata.kind':'photo'}, {'metadata.resident_id':1}).sort('uploadDate',1): d[f['metadata']['resident_id']]=str(f['_id'])
     return d
 
 def upload(field, rid, kind, category='', complaint_id=None):
@@ -221,11 +244,43 @@ def signout():
     return redirect(url_for('signin', role=role))
 
 
+# Keep MongoDB I/O bounded across requests. Each job completes its own cursor
+# and uses only the thread-safe MongoClient, never Flask session state.
+_dashboard_io = ThreadPoolExecutor(max_workers=4, thread_name_prefix='dashboard')
+
+
+def complaint_counts():
+    # Aggregate only the counts/scores required for the overview. No private
+    # descriptions, names or uploaded file data are loaded here unnecessarily.
+    return {d['_id']: d['n'] for d in mongo.complaints.aggregate([
+        {'$group': {'_id': '$status', 'n': {'$sum': 1}}}])}
+
+
+def rating_summary():
+    return next(iter(mongo.feedback.aggregate([
+        {'$group': {'_id': None, 'n': {'$sum': 1}, **{s: {'$avg': '$scores.'+s} for s in RATINGS}}}])), None)
+
+
+def verified_categories():
+    verified = {}
+    for doc in mongo['fs.files'].find({'metadata.kind':'document', 'metadata.verified':True},
+            {'_id':0, 'metadata.resident_id':1, 'metadata.category':1}):
+        meta = doc['metadata']
+        verified.setdefault(meta['resident_id'], set()).add(meta['category'])
+    return verified
+
+
+def recent_activity():
+    return list(mongo.activity.find().sort('created_at', -1).limit(8))
+
+
 @app.get('/')
 @login_required
 def dashboard():
     if not current_user.manager: return redirect(url_for('portal'))
     today = date.today()
+    tasks = [_dashboard_io.submit(fn) for fn in
+             (complaint_counts, rating_summary, verified_categories, recent_activity)]
     # Four small SQL result sets on one pooled connection instead of six
     # separate TLS connections and fetching every resident, bed and bill.
     with sql() as c:
@@ -244,48 +299,78 @@ def dashboard():
         c.execute("SELECT DATE_FORMAT(paid_at,'%Y-%m') m,SUM(amount) total FROM payments GROUP BY m ORDER BY m DESC LIMIT 12")
         payments = c.fetchall()[::-1]
 
-    # Aggregate only the counts/scores required for the overview. No private
-    # descriptions, names or uploaded file data are loaded here unnecessarily.
-    complaints = {d['_id']: d['n'] for d in mongo.complaints.aggregate([
-        {'$group': {'_id': '$status', 'n': {'$sum': 1}}}])}
-    feedback = next(iter(mongo.feedback.aggregate([
-        {'$group': {'_id': None, 'n': {'$sum': 1}, **{s: {'$avg': '$scores.'+s} for s in RATINGS}}}])), None)
-    verified = {}
-    for doc in mongo['fs.files'].find({'metadata.kind':'document', 'metadata.verified':True},
-            {'_id':0, 'metadata.resident_id':1, 'metadata.category':1}):
-        meta = doc['metadata']
-        verified.setdefault(meta['resident_id'], set()).add(meta['category'])
+    complaints, feedback, verified, logs = (task.result() for task in tasks)
     pending_docs = sum(not set(DOC_TYPES[:3]).issubset(verified.get(r['id'], set())) for r in active)
     onleave = sum(bool(r['onleave']) for r in active)
     occupied, vacant, beds = (int(occupancy[k]) for k in ('occupied','vacant','total_beds'))
     monthly = next((p['total'] for p in payments if p['m']==today.strftime('%Y-%m')), 0)
     stats=[('Rooms',occupancy['room_count']),('Total beds',beds),('Current residents',len(active)),('Vacant beds',vacant),('Monthly collection',f"₹{monthly:,.2f}"),('Pending rent',f"₹{due:,.2f}"),('Pending complaints',sum(n for status,n in complaints.items() if status!='Resolved')),('Residents with pending documents',pending_docs),('Residents on leave',onleave),('Food headcount',len(active)-onleave),('Average feedback',f"{feedback['Overall']:.1f}/5" if feedback else '-')]
     charts=[dict(title='Monthly revenue',labels=[p['m'] for p in payments],values=[float(p['total']) for p in payments]),dict(title='Occupancy',labels=['Occupied','Available','Unavailable'],values=[occupied,vacant,beds-occupied-vacant]),dict(title='Complaints',labels=['Pending','In progress','Resolved'],values=[complaints.get(s,0) for s in ['Pending','In progress','Resolved']]),dict(title='Feedback / 5',labels=RATINGS,values=[round(feedback[s],2) if feedback else 0 for s in RATINGS])]
-    return render_template('dashboard.html',stats=stats,charts=charts,logs=list(mongo.activity.find().sort('created_at',-1).limit(8)))
+    return render_template('dashboard.html',partial=request.headers.get('X-SmartPG-Refresh') == '1',stats=stats,charts=charts,logs=logs)
 
 @app.get('/rooms')
 @manager_only
+@grouped_reads
 def rooms_page(): return render_template('rooms.html',rooms=query('SELECT * FROM rooms ORDER BY number'),beds=bed_rows(),photos=photos(),history=query(HISTORY_SQL+' ORDER BY a.id DESC'),rates=RATES)
 
 @app.get('/residents')
 @manager_only
+@grouped_reads
 def residents_page():
     rows=resident_rows(); q=request.args.get('q','').lower().strip()
     if q: rows=[r for r in rows if any(q in str(r.get(k) or '').lower() for k in ('name','phone','email','room','id'))]
-    verified=list(mongo['fs.files'].find({'metadata.kind':'document','metadata.verified':True})); pending={r['id'] for r in rows if not set(DOC_TYPES[:3]).issubset({d['metadata']['category'] for d in verified if d['metadata']['resident_id']==r['id']})}
+    verified = verified_categories()
+    required = set(DOC_TYPES[:3])
+    pending = {r['id'] for r in rows if not required.issubset(verified.get(r['id'], set()))}
     return render_template('residents.html',rows=rows,beds=available(),photos=photos(),q=q,pending=pending)
 
 @app.get('/residents/<int:rid>')
 @manager_only
+@grouped_reads
 def profile(rid):
     r=one(ACTIVE_SQL+' WHERE r.id=%s',(rid,))
     if not r: abort(404)
     p=mongo.profiles.find_one({'resident_id':rid}) or {}; docs=list(mongo['fs.files'].find({'metadata.resident_id':rid,'metadata.kind':'document'}).sort('uploadDate',-1));
-    return render_template('profile.html',r=r,p=p,docs=docs,photo=photos().get(rid),beds=available(),history=query(HISTORY_SQL+' WHERE a.resident_id=%s ORDER BY a.id DESC',(rid,)),missing=[d for d in DOC_TYPES[:3] if not any(f['metadata']['category']==d and f['metadata']['verified'] for f in docs)])
+    return render_template('profile.html',r=r,p=p,docs=docs,photo=latest_photo(rid),beds=available(),history=query(HISTORY_SQL+' WHERE a.resident_id=%s ORDER BY a.id DESC',(rid,)),missing=[d for d in DOC_TYPES[:3] if not any(f['metadata']['category']==d and f['metadata']['verified'] for f in docs)])
+
+PAGE_SIZE = 50
+
+
+def page_offset():
+    page = request.args.get('page', 1, type=int)
+    if not 1 <= page <= 1000000:
+        abort(404)
+    return (page - 1) * PAGE_SIZE
+
+
+def page_links(rows, offset, **filters):
+    page = offset // PAGE_SIZE + 1
+    return dict(previous_url=url_for(request.endpoint, page=page-1, **filters) if page > 1 else None,
+                next_url=url_for(request.endpoint, page=page+1, **filters) if len(rows)>PAGE_SIZE else None)
+
 
 @app.get('/rent')
 @manager_only
-def rent(): return render_template('rent.html',residents=resident_rows(),bills=query(BILL_SQL+' ORDER BY b.month DESC,r.name'),payments=query('SELECT p.*,b.month,r.name FROM payments p JOIN bills b ON p.bill_id=b.id JOIN residents r ON r.id=b.resident_id ORDER BY p.id DESC'),deposits=query('SELECT d.*,r.name FROM deposits d JOIN residents r ON r.id=d.resident_id ORDER BY d.id DESC'))
+@grouped_reads
+def rent():
+    offset = page_offset()
+    payments = query("""SELECT p.*,b.month,r.name FROM payments p JOIN bills b ON p.bill_id=b.id
+                        JOIN residents r ON r.id=b.resident_id ORDER BY p.id DESC LIMIT %s OFFSET %s""",
+                     (PAGE_SIZE+1, offset))
+    deposits = query('SELECT d.*,r.name FROM deposits d JOIN residents r ON r.id=d.resident_id ORDER BY d.id DESC')
+    balances = {}
+    for d in deposits:
+        rid = d['resident_id']
+        balances[rid] = balances.get(rid, 0) + (d['amount'] if d['kind']=='Received' else -d['amount'])
+    return render_template('rent.html', residents=resident_rows(), bills=query(BILL_SQL+' ORDER BY b.month DESC,r.name'),
+                           payments=payments[:PAGE_SIZE], deposits=deposits, balances=balances,
+                           **page_links(payments, offset))
+
+
+def history_page(collection, filters, offset):
+    return list(collection.find(filters).sort([('created_at', -1), ('_id', -1)])
+                .skip(offset).limit(PAGE_SIZE+1))
+
 
 @app.get('/complaints')
 @manager_only
@@ -294,7 +379,12 @@ def complaints_page():
     if status: filters['status']=status
     if category: filters['category']=category
     if room.isdigit(): filters['room_id']=int(room)
-    return render_template('complaints.html',items=list(mongo.complaints.find(filters).sort('created_at',-1)),rooms=query('SELECT * FROM rooms ORDER BY number'),status=status,category=category,room=room)
+    offset = page_offset()
+    rows = history_page(mongo.complaints, filters, offset)
+    choices = dict(status=status, category=category, room=room)
+    return render_template('complaints.html', items=rows[:PAGE_SIZE],
+                           rooms=query('SELECT id,number FROM rooms ORDER BY number'),
+                           **choices, **page_links(rows, offset, **choices))
 
 @app.get('/feedback')
 @manager_only
@@ -307,14 +397,19 @@ def feedback_page():
 
 @app.get('/activity')
 @manager_only
-def activity(): return render_template('activity.html',logs=list(mongo.activity.find().sort('created_at',-1).limit(500)))
+def activity():
+    offset = page_offset()
+    rows = history_page(mongo.activity, {}, offset)
+    return render_template('activity.html', logs=rows[:PAGE_SIZE], **page_links(rows, offset))
 
 @app.get('/visitors')
 @manager_only
+@grouped_reads
 def visitors(): return render_template('visitors.html',residents=resident_rows(),items=query('SELECT v.*,r.name resident FROM visitors v JOIN residents r ON r.id=v.resident_id ORDER BY v.id DESC'))
 
 @app.get('/leave')
 @manager_only
+@grouped_reads
 def leave(): return render_template('leave.html',residents=resident_rows(),items=query('SELECT l.*,r.name resident FROM leaves l JOIN residents r ON r.id=l.resident_id ORDER BY l.id DESC'))
 
 @app.get('/portal/feedback')
@@ -333,12 +428,12 @@ def resident_service(feedback_view):
     if current_user.manager:
         return redirect(url_for('dashboard'))
     rid = int(current_user.id)
-    resident = one(ACTIVE_SQL + ' WHERE r.id=%s AND r.active=1', (rid,))
+    resident = g.get('portal_resident')
     if not resident:
         abort(403)
     collection = mongo.feedback if feedback_view else mongo.complaints
     items = list(collection.find({'resident_id': rid}).sort('created_at', -1))
-    return render_template('portal.html', r=resident, feedback_view=feedback_view, items=items)
+    return render_template('portal.html', partial=request.headers.get('X-SmartPG-Refresh') == '1', r=resident, feedback_view=feedback_view, items=items)
 
 
 MANAGER_ACTIONS = {
@@ -530,7 +625,7 @@ def idcard(rid):
     r=one(ACTIVE_SQL+' WHERE r.id=%s AND r.active=1',(rid,))
     if not r: abort(404)
     buf=io.BytesIO(); c=canvas.Canvas(buf,pagesize=(340,210)); c.setFillColorRGB(.04,.29,.21); c.rect(0,160,340,50,fill=1,stroke=0); c.setFillColorRGB(1,1,1); c.setFont('Helvetica-Bold',16); c.drawString(15,180,'SMART PG | RESIDENT ID'); c.setFillColorRGB(.08,.15,.12)
-    f=photos().get(rid)
+    f=latest_photo(rid)
     if f: c.drawImage(ImageReader(io.BytesIO(files.get(ObjectId(f)).read())),15,53,75,95,preserveAspectRatio=True,anchor='c')
     else: c.rect(15,53,75,95); c.setFont('Helvetica',9); c.drawString(22,95,'No photo')
     c.setFont('Helvetica-Bold',12); c.drawString(100,137,r['name'][:32]); c.setFont('Helvetica',10)

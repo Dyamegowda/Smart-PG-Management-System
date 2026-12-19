@@ -1,7 +1,8 @@
-{% extends 'base.html' %}
+{% extends 'fragment.html' if partial else 'base.html' %}
 {% from 'macros.html' import complaint_form, complaints_table, feedback_form, feedback_list with context %}
 {% block title %}{{ 'My feedback' if feedback_view else 'My complaints' }}{% endblock %}
 {% block content %}
+{% if not partial %}
 <div class="page-heading">
   <div>
     <p class="eyebrow">{{ r.name }} · {{ r.room or 'Unassigned' }}{% if r.bed %} / {{ r.bed }}{% endif %}</p>
@@ -9,25 +10,30 @@
   </div>
 </div>
 <div class="service-layout">
+  {% endif %}
   {% if feedback_view %}
+  {% if not partial %}
   <section class="card">
     <h2>Rate your stay</h2>
     <p>Rate each service from 1 (poor) to 5 (excellent). Your manager can see your ratings and suggestions.</p>
     {{ feedback_form() }}
   </section>
-  <section>
+  {% endif %}
+  <section id="live-content">
     <h2>Previous feedback</h2>
     {{ feedback_list(items) }}
   </section>
   {% else %}
+  {% if not partial %}
   <section class="card">
     <h2>Report an issue</h2>
     {{ complaint_form() }}
   </section>
-  <section>
+  {% endif %}
+  <section id="live-content">
     <h2>Complaint history</h2>
     {{ complaints_table(items) }}
   </section>
   {% endif %}
-</div>
+{% if not partial %}</div>{% endif %}
 {% endblock %}

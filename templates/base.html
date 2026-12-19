@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}{{ 'Manager' if current_user.is_authenticated and current_user.manager else 'Resident' }}{% endblock %} | Smart PG</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=assets['style.css']) }}">
 </head>
 <body>
 {% if current_user.is_authenticated %}
@@ -35,12 +35,15 @@
 {% endif %}
 <main class="{{ 'login-main' if not current_user.is_authenticated else '' }}">
   {% if current_user.is_authenticated %}
-  <header class="top"><span>{{ 'MANAGER' if manager else 'RESIDENT' }} PORTAL</span><div class="top-tools"><span>{{ today }}</span><button type="button" class="secondary refresh-button" onclick="this.disabled=true;this.textContent='Refreshing…';window.location.reload()">Refresh</button></div></header>
+  <header class="top"><span>{{ 'MANAGER' if manager else 'RESIDENT' }} PORTAL</span><div class="top-tools"><span>{{ today }}</span><button type="button" class="secondary refresh-button">Refresh</button></div></header>
   {% endif %}
   {% for category,message in get_flashed_messages(with_categories=true) %}
     <div class="flash {{category}}" role="status">{{ message }}</div>
   {% endfor %}
   {% block content %}{% endblock %}
 </main>
+{% if current_user.is_authenticated %}
+<script defer src="{{ url_for('static', filename='refresh.js', v=assets['refresh.js']) }}"></script>
+{% endif %}
 </body>
 </html>

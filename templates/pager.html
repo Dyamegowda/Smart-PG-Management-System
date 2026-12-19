@@ -1,0 +1,6 @@
+{% if previous_url or next_url %}
+<div class="row">
+  {% if previous_url %}<a class="button secondary" href="{{ previous_url }}">Newer records</a>{% endif %}
+  {% if next_url %}<a class="button secondary" href="{{ next_url }}">Older records</a>{% endif %}
+</div>
+{% endif %}
